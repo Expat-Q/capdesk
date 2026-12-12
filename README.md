@@ -1,0 +1,160 @@
+﻿# CapDesk — Hard-Capped Autonomous U.S. Stocks Agent on Solana
+
+> **Long Tail: A CoinGecko API Hackathon on Solana — AI Agents Track**
+>
+> Automate 24/7 fractional U.S. stock trading (`xStocks`) on Solana — **without giving an AI agent custody of your main wallet keys**. Powered by **CoinGecko OHLCV, Spot & On-Chain DEX Pools** as a deterministic safety oracle, **Gemini 2.5 Flash**, **Server-Enforced Hard Spend Caps**, **Scoped Ed25519 Agent Vaults**, **24/7 Server DCA Workers**, **Jupiter Swap v1**, **Authenticated MCP**, and **`x402` Solana Micropayments**.
+
+- **GitHub Repository:** [https://github.com/whale3il/Capdesk](https://github.com/whale3il/Capdesk)
+- **Demo Video:** `CapDesk-Demo.mp4` *(76s 1080p walkthrough — attach YouTube / X link upon submission)*
+
+---
+
+## The Problem (Why Solana AI Trading Agents Fly Blind)
+
+Users want 24/7 autonomous U.S. stock trading on Solana, but today face two broken failure modes:
+
+1. **Data Blindness (Raw DEX Quotes Aren't Enough):** An agent reading raw DEX quotes alone cannot detect extreme 24h stock volatility spikes, toxic execution spreads versus true global spot price, or shallow liquidity across Raydium, Orca, and Meteora pools.
+2. **Main-Wallet Key Custody Risk:** Handing your main Phantom/Solflare wallet keys to an LLM agent means a single bad candle, toxic pool quote, or prompt hallucination can drain your entire portfolio while you sleep.
+
+---
+
+## The Solution & Architecture
+
+**CapDesk** solves both by using **CoinGecko's OHLCV, Spot, and On-Chain DEX Pool APIs** as a **deterministic safety oracle** — paired with a **non-custodial Scoped Agent Vault** and **server-enforced hard spend caps** that the LLM can never bypass:
+
+```text
+CoinGecko Analyst & On-Chain APIs (Deterministic Safety Oracle)
+  ├── GET /api/v3/coins/{id}/ohlc?days=30             → Live Candles, RSI-14, SMA-20 & 24h Volatility Quarantine
+  ├── GET /api/v3/coins/markets (Spot) vs. Jupiter    → On-Chain Execution Spread Guardrail (blocks > 2.5% spread)
+  └── GET /api/v3/onchain/.../tokens/{mint}/pools     → Multi-DEX Liquidity Radar (Raydium, Orca, Meteora)
+       │
+       ▼
+CapDesk Server-Side Safety Engine — evaluateTradeGuardrails()
+  ├── HARD STOPS (Never Bypassed): Emergency Freeze • Daily Spend Cap • Weekly Spend Cap → BLOCKED_CAP_EXCEEDED
+  └── SOFT HITL QUARANTINE: Per-Tx Ceiling ($25/$35) • CoinGecko 24h Volatility Spike   → Amber Human Approval Card
+       │
+       ├──► Hybrid AI Copilot (FastPath deterministic + Gemini 2.5 Flash LLM)
+       ├──► 24/7 Server DCA & Dip-Buy Worker (src/instrumentation.ts + /api/cron/evaluate-rules)
+       ├──► Scoped Ed25519 Solana Agent Vault (AES-256-GCM • Deposit USDC/SOL • Solana Pay QR • Sweep • Base58 Export)
+       └──► Agent Standards: Authenticated /api/mcp • /api/x402/signal ($0.01 USDC) • /.well-known/agent.json
+```
+
+---
+
+## Core Capabilities
+
+1. **Non-Custodial Main Wallet Protection (`Scoped Solana Agent Vault`):**
+   - Provisions a dedicated Solana Ed25519 sub-wallet encrypted server-side with `AES-256-GCM`. You deposit only your chosen trading allowance (`USDC` + gas `SOL`) — your main wallet keys are **never exposed**.
+   - Supports **1-click USDC/SOL deposits** (via server-side `/api/rpc` failover proxy), **Solana Pay QR**, **1-click SOL sweep back**, and **gated Base58 Private Key Export** for direct import into Phantom or Solflare.
+2. **Server-Enforced Hard Spend Caps vs. Soft HitL Quarantine (`/terminal` & `/guardrails`):**
+   - Enforced uniformly across **Manual Trades, Gemini Copilot, 24/7 Server Worker, and External MCP Calls**:
+     - **Hard Stops:** `Emergency Freeze` (`BLOCKED_FROZEN`), `Daily Spend Cap` (`BLOCKED_CAP_EXCEEDED`), and `Weekly Spend Cap` immediately reject over-limit orders.
+     - **Soft Quarantine:** Orders above your `Per-Tx Auto-Approve Ceiling` or during a CoinGecko `24h Volatility Spike` pause in an **Amber Approval Card** for human confirmation.
+3. **Hybrid AI Copilot (FastPath + Gemini 2.5 Flash):**
+   - **FastPath:** Instant deterministic execution for commands like `"Buy $20 NVDAx now"`, `"DCA $20 into NVDAx every 20 mins"`, or `"Freeze wallet"`.
+   - **Gemini 2.5 Flash:** Conversational market comparisons grounded in live CoinGecko prices, 24h volume, `RSI-14`, and `SMA-20`.
+4. **24/7 Autonomous Server Worker (`src/instrumentation.ts` + `/api/cron/evaluate-rules`):**
+   - Minute-level DCA intervals (`5m`, `20m`, `1h`, `Daily`, `Weekly`), Dip-Buy triggers, and Take-Profit rules persist server-side and auto-evaluate every 60 seconds even when all browser tabs are closed.
+5. **External AI Agent Standards (`/api/mcp`, `/api/x402/signal`, `/.well-known/agent.json`):**
+   - **Authenticated MCP JSON-RPC 2.0 (`/api/mcp`)** + **OpenAPI 3.0 (`/api/openapi.json`)** for Claude Desktop & Cursor (`veil_list_stocks`, `veil_analyze_stock`, `veil_get_portfolio`, `veil_execute_trade`, `veil_create_rule`, `veil_quote_trade`) — all constrained by your vault's hard caps.
+   - **`x402` Solana Micropayments (`/api/x402/signal`):** Spec-compliant `HTTP 402 Payment Required` endpoint selling live CoinGecko + Multi-DEX stock signals for `$0.01 USDC` on Solana.
+   - **Solana Agent Registry / A2A Card (`/.well-known/agent.json`):** Machine-readable discovery card linking CapDesk's MCP, x402, and Guardrail policies.
+
+---
+
+## Screenshots
+
+| Gemini Copilot + Live CoinGecko Chart | 24/7 Autonomous DCA & Dip-Buy Rules |
+| :---: | :---: |
+| ![CapDesk AI Copilot](docs/screenshots/01-copilot-terminal.png) | ![CapDesk 24/7 DCA Rules](docs/screenshots/02-24x7-dca-rules.png) |
+
+| Scoped Ed25519 Solana Agent Vault | Guardrails, Authenticated MCP & x402 |
+| :---: | :---: |
+| ![CapDesk Scoped Agent Vault](docs/screenshots/03-scoped-agent-vault.png) | ![CapDesk Guardrails MCP x402](docs/screenshots/04-guardrails-mcp-x402.png) |
+
+---
+
+## How CoinGecko API Is Used
+
+| CoinGecko Endpoint | Purpose in CapDesk |
+|---|---|
+| `GET /api/v3/coins/markets?vs_currency=usd&ids=...` | Live prices, 24h % change, 24h volume, volatility guardrail checks, and 24/7 rule evaluation across 8 Solana `xStocks` (`NVDAx`, `SPYx`, `AAPLx`, `TSLAx`, `MSFTx`, `AMZNx`, `GOOGLx`, `METAx`) |
+| `GET /api/v3/coins/{id}/ohlc?vs_currency=usd&days={1\|7\|30\|90}` | Powers the TradingView `lightweight-charts` candlestick terminal and real-time **RSI-14** & **SMA-20** calculation |
+| `GET /api/v3/onchain/networks/solana/tokens/{mint}/pools` | Powers the live **Solana DEX Pool Radar** (`Raydium CLMM`, `Orca`, `Meteora`) with TVL & 24h volume alongside the **CoinGecko Spot vs. Jupiter Execution Spread Guardrail** |
+
+*Market and on-chain pool data provided by [CoinGecko API](https://www.coingecko.com/en/api?utm_source=capdesk&utm_medium=referral).*
+
+---
+
+## How Solana Is Used
+
+1. **Scoped Solana Ed25519 Agent Vault:** Generates a dedicated, server-encrypted (`AES-256-GCM`) Solana sub-wallet per user so autonomous 24/7 trades never touch or expose the user's main Phantom/Solflare private key. Supports 1-click `USDC`/`SOL` deposits via `/api/rpc`, **Solana Pay QR**, **1-click SOL Sweep**, and **Base58 key export**.
+2. **Jupiter Swap API v1 Mainnet Execution + Spread Guardrail:** Routes fractional `xStocks` swaps on Solana Mainnet while comparing live Jupiter execution quotes against CoinGecko Spot in real time (blocking toxic spreads `> 2.5%`).
+3. **Solana On-Chain DEX Pool Radar:** Streams live Solana pool liquidity and 24h volume across **Raydium CLMM**, **Orca Whirlpools**, and **Meteora DLMM**.
+4. **`x402` Solana USDC Micropayments & Agent Registry:** Implements `HTTP 402 Payment Required` (`/api/x402/signal`) for `$0.01 USDC` on-chain signal payments on Solana alongside a machine-readable `/.well-known/agent.json` discovery card.
+
+---
+
+## What Was Built From 1 Dec Onwards (CoinGecko × Solana Hackathon)
+
+CapDesk was inspired by an earlier NEAR-based concept (`VeilX-Agent`), and **the entire Solana + CoinGecko codebase in this repository was built from scratch from 1 Dec onwards** specifically for the **Long Tail: CoinGecko API Hackathon on Solana**, including:
+- Complete **CoinGecko Analyst & On-Chain API** engine (`coins/markets`, `coins/{id}/ohlc`, `RSI-14`/`SMA-20`, volatility quarantine, and Solana DEX pool radar for Raydium/Orca/Meteora)
+- **Live CoinGecko Spot vs. Jupiter DEX Execution Spread Guardrail**
+- **Server-side `evaluateTradeGuardrails()` engine** enforcing Hard Spend Caps (`BLOCKED_CAP_EXCEEDED`, `BLOCKED_FROZEN`) vs. Soft HitL Quarantine across Copilot, Manual Trade, 24/7 Worker, and MCP (`7/7` Vitest tests)
+- **24/7 Server-Side Autonomous DCA & Dip-Buy Worker** (`src/instrumentation.ts` + `/api/cron/evaluate-rules` + `vercel.json`)
+- **Scoped Solana Ed25519 Agent Vault** (`AES-256-GCM`, 1-click USDC/SOL deposits via `/api/rpc`, Solana Pay QR, SOL sweep, gated Base58 export)
+- **Authenticated MCP JSON-RPC 2.0 (`/api/mcp`)**, **OpenAPI 3.0**, **`x402` Solana Micropayments (`/api/x402/signal`)**, and **`/.well-known/agent.json`**
+
+---
+
+## Launch Locally (Under 60 Seconds)
+
+### Prerequisites
+- **Node.js 20+** and **npm**
+- A **CoinGecko API Key** ([coingecko.com/en/api](https://www.coingecko.com/en/api))
+- A **Gemini API Key** ([aistudio.google.com](https://aistudio.google.com/)) for conversational LLM analysis
+
+### 1. Install Dependencies
+```bash
+npm install
+```
+
+### 2. Configure `.env.local`
+```bash
+cp .env.example .env.local
+```
+```env
+COINGECKO_API_KEY=your_coingecko_api_key_here
+COINGECKO_API_BASE=https://pro-api.coingecko.com/api/v3
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_MODEL=gemini-2.5-flash
+VEIL_VAULT_SECRET=any_long_random_secret_string
+SOLANA_RPC_URL=https://solana-rpc.publicnode.com
+```
+
+### 3. Run Unit Tests (`7/7` Vitest Passing) & Start
+```bash
+npm run test
+npm run dev
+```
+Open **[http://localhost:3000/terminal](http://localhost:3000/terminal)** and **[http://localhost:3000/guardrails](http://localhost:3000/guardrails)**.
+
+---
+
+## Quick Judge Walkthrough (2 Minutes)
+
+1. **CoinGecko OHLCV + Spread Guardrail (`/terminal`):** Switch between `NVDAx`, `SPYx`, and `AAPLx` to inspect live candlesticks, `RSI-14`, `SMA-20`, **On-Chain Spread Guardrail**, and **Raydium/Orca/Meteora DEX Pools**.
+2. **Test Hard Caps Live (`AI Copilot`):**
+   - Type `"Buy $20 NVDAx now"` → executes immediately and updates **Available Cash** & **24H Cap**.
+   - Type `"Buy $200 TSLAx now"` → instantly hard-blocked (`BLOCKED_CAP_EXCEEDED`).
+3. **24/7 Autonomous DCA (`Trade & Rules`):** Click **START 24/7 DCA ($20 NVDAX)** with a `20m` interval — persists server-side and continues running when the tab is closed.
+4. **Scoped Agent Vault (`Agent Vault`):** View the dedicated Ed25519 sub-wallet (`DEPOSIT USDC/SOL`, `PAY QR`, `SWEEP`, gated `EXPORT`).
+5. **MCP & `x402` (`/guardrails`):** Run `Test veil_execute_trade($10 SPYx)`, `Test HTTP 402 Challenge`, click `Unlock Live Signal (Owner Key)` (`HTTP 200`), and inspect `/.well-known/agent.json`.
+
+---
+
+## Tech Stack
+- **Framework:** Next.js 15 (App Router, TypeScript), Tailwind CSS, Vitest (`7/7` guardrail & worker tests)
+- **Market Data:** CoinGecko API (`coins/markets`, `coins/{id}/ohlc`, On-Chain Solana DEX pools)
+- **AI & Agent Standards:** Gemini 2.5 Flash, Model Context Protocol (`/api/mcp`), OpenAPI 3.0, `x402` HTTP 402 Micropayments, `/.well-known/agent.json`
+- **On-Chain Execution:** Solana Mainnet, Jupiter Swap API v1, AES-256-GCM Scoped Ed25519 Agent Vault, TradingView `lightweight-charts`

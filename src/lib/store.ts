@@ -1,0 +1,294 @@
+﻿import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import {
+  DEFAULT_GUARDRAIL_POLICY,
+  type GuardrailPolicy,
+  type GuardrailSpendState,
+} from "./guardrails";
+
+export interface StoredHolding {
+  symbol: string;
+  shares: number;
+  avgCostUsd: number;
+}
+
+export interface StoredRule {
+  id: string;
+  kind: "dca" | "dip_buy" | "take_profit";
+  stockSymbol: string;
+  stockId: string;
+  amountUsd: number;
+  intervalMinutes?: number; // Supports 5m, 20m, 60m, 1440m (daily), 10080m (weekly)
+  cadenceLabel?: string;
+  triggerPriceUsd?: number;
+  targetPct?: number;
+  nextRunAt?: number;
+  lastExecutedAt?: number;
+  executionsCount: number;
+  lastStatus?: string;
+  summary: string;
+  active: boolean;
+  createdAt: number;
+}
+
+export interface StoredPendingTrigger {
+  id: string;
+  ruleId: string;
+  stockSymbol: string;
+  side: "buy" | "sell";
+  amountUsd: number;
+  livePriceUsd: number;
+  reason: string;
+  kind: "quarantined" | "vault_insufficient";
+  deactivateAfterExec?: boolean;
+  nextRunAt?: number;
+  createdAt: number;
+}
+
+export interface StoredOrder {
+  id: string;
+  mode: "paper" | "live";
+  side: "buy" | "sell";
+  symbol: string;
+  amountUsd: number;
+  shares: number;
+  priceUsd: number;
+  txSig?: string;
+  source: "copilot" | "manual" | "rule_engine" | "mcp";
+  timestamp: number;
+}
+
+export interface ActivityLogEntry {
+  id: string;
+  timestamp: number;
+  source: "worker" | "copilot" | "manual" | "mcp" | "vault";
+  level: "info" | "success" | "warn" | "error";
+  message: string;
+}
+
+export interface StoredAgentVault {
+  publicKey: string;
+  encryptedSecretKey: string;
+  createdAt: number;
+}
+
+export interface AccountState {
+  accountId: string;
+  executionMode: "paper" | "live";
+  paperCashUsd: number;
+  holdings: Record<string, StoredHolding>;
+  rules: StoredRule[];
+  pendingTriggers: StoredPendingTrigger[];
+  orders: StoredOrder[];
+  activityLog: ActivityLogEntry[];
+  policy: GuardrailPolicy;
+  spend: GuardrailSpendState;
+  mcpApiKey: string;
+  agentVault?: StoredAgentVault;
+  lastRuleCheckAt: number | null;
+  updatedAt: number;
+}
+
+export interface PublicAccountState extends Omit<AccountState, "agentVault"> {
+  agentVault?: {
+    publicKey: string;
+    createdAt: number;
+  };
+}
+
+const DATA_DIR = path.join(process.cwd(), ".veilsol-data");
+const DATA_FILE = path.join(DATA_DIR, "accounts.json");
+
+const globalStore = globalThis as unknown as {
+  __capdeskAccounts?: Map<string, AccountState>;
+  __capdeskLoaded?: boolean;
+};
+
+function getMap(): Map<string, AccountState> {
+  if (!globalStore.__capdeskAccounts) {
+    globalStore.__capdeskAccounts = new Map<string, AccountState>();
+  }
+  if (!globalStore.__capdeskLoaded) {
+    globalStore.__capdeskLoaded = true;
+    try {
+      if (fs.existsSync(DATA_FILE)) {
+        const raw = fs.readFileSync(DATA_FILE, "utf8");
+        const parsed = JSON.parse(raw) as Record<string, AccountState>;
+        for (const [k, v] of Object.entries(parsed)) {
+          globalStore.__capdeskAccounts.set(k, v);
+        }
+      }
+    } catch {
+      // Fresh store on first run or read-only filesystem
+    }
+  }
+  return globalStore.__capdeskAccounts;
+}
+
+export function persistStore() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const obj: Record<string, AccountState> = {};
+    for (const [k, v] of getMap().entries()) {
+      obj[k] = v;
+    }
+    fs.writeFileSync(DATA_FILE, JSON.stringify(obj, null, 2), "utf8");
+  } catch {
+    // On read-only serverless fs, in-memory store still operates cleanly
+  }
+}
+
+export function createDefaultAccount(accountId: string): AccountState {
+  return {
+    accountId,
+    executionMode: "paper",
+    paperCashUsd: 10000,
+    holdings: {},
+    rules: [],
+    pendingTriggers: [],
+    orders: [],
+    activityLog: [
+      {
+        id: `log_init_${Date.now()}`,
+        timestamp: Date.now(),
+        source: "worker",
+        level: "info",
+        message: "CapDesk Autonomous Account initialized ($10,000 Paper Sandbox + Guardrails active).",
+      },
+    ],
+    policy: { ...DEFAULT_GUARDRAIL_POLICY },
+    spend: { dailySpentUsd: 0, weeklySpentUsd: 0 },
+    mcpApiKey: `vsol_${crypto.randomBytes(16).toString("hex")}`,
+    lastRuleCheckAt: null,
+    updatedAt: Date.now(),
+  };
+}
+
+export function getOrCreateAccount(accountId = "paper-demo"): AccountState {
+  const cleanId = (accountId || "paper-demo").trim() || "paper-demo";
+  const map = getMap();
+  let acc = map.get(cleanId);
+  if (!acc) {
+    acc = createDefaultAccount(cleanId);
+    map.set(cleanId, acc);
+    persistStore();
+  }
+  return acc;
+}
+
+export function getAllAccounts(): AccountState[] {
+  return Array.from(getMap().values());
+}
+
+export function findAccountByMcpKey(apiKey: string): AccountState | undefined {
+  const clean = apiKey.trim();
+  if (!clean) return undefined;
+  for (const acc of getMap().values()) {
+    if (acc.mcpApiKey === clean) return acc;
+  }
+  return undefined;
+}
+
+export function saveAccount(acc: AccountState) {
+  acc.updatedAt = Date.now();
+  getMap().set(acc.accountId, acc);
+  persistStore();
+}
+
+export function toPublicAccount(acc: AccountState): PublicAccountState {
+  const { agentVault, ...rest } = acc;
+  return {
+    ...rest,
+    agentVault: agentVault
+      ? { publicKey: agentVault.publicKey, createdAt: agentVault.createdAt }
+      : undefined,
+  };
+}
+
+export function appendLog(
+  acc: AccountState,
+  entry: Omit<ActivityLogEntry, "id" | "timestamp">
+) {
+  acc.activityLog.unshift({
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: Date.now(),
+    ...entry,
+  });
+  if (acc.activityLog.length > 60) {
+    acc.activityLog = acc.activityLog.slice(0, 60);
+  }
+}
+
+export function applyPaperOrderOnAccount(
+  acc: AccountState,
+  params: {
+    side: "buy" | "sell";
+    symbol: string;
+    amountUsd: number;
+    priceUsd: number;
+    source: StoredOrder["source"];
+  }
+): { ok: boolean; message: string; shares: number } {
+  const { side, symbol, amountUsd, priceUsd, source } = params;
+  if (priceUsd <= 0 || amountUsd <= 0) {
+    return { ok: false, message: "Invalid price or amount.", shares: 0 };
+  }
+  const shares = amountUsd / priceUsd;
+
+  if (side === "buy") {
+    if (amountUsd > acc.paperCashUsd + 0.01) {
+      return {
+        ok: false,
+        message: `Insufficient Paper Cash ($${acc.paperCashUsd.toFixed(2)} available).`,
+        shares: 0,
+      };
+    }
+    acc.paperCashUsd = Number(Math.max(0, acc.paperCashUsd - amountUsd).toFixed(2));
+    const existing = acc.holdings[symbol];
+    if (!existing) {
+      acc.holdings[symbol] = { symbol, shares, avgCostUsd: priceUsd };
+    } else {
+      const totalShares = existing.shares + shares;
+      const avgCostUsd =
+        (existing.shares * existing.avgCostUsd + shares * priceUsd) / totalShares;
+      acc.holdings[symbol] = { symbol, shares: totalShares, avgCostUsd };
+    }
+    acc.spend.dailySpentUsd = Number((acc.spend.dailySpentUsd + amountUsd).toFixed(2));
+    acc.spend.weeklySpentUsd = Number((acc.spend.weeklySpentUsd + amountUsd).toFixed(2));
+  } else {
+    const existing = acc.holdings[symbol];
+    if (!existing || existing.shares * priceUsd < amountUsd * 0.98) {
+      return {
+        ok: false,
+        message: `Insufficient ${symbol} paper position to sell $${amountUsd.toFixed(2)}.`,
+        shares: 0,
+      };
+    }
+    const nextShares = Math.max(0, existing.shares - shares);
+    acc.paperCashUsd = Number((acc.paperCashUsd + amountUsd).toFixed(2));
+    if (nextShares < 1e-6) delete acc.holdings[symbol];
+    else acc.holdings[symbol] = { ...existing, shares: nextShares };
+  }
+
+  acc.orders.unshift({
+    id: `ord_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    mode: "paper",
+    side,
+    symbol,
+    amountUsd: Number(amountUsd.toFixed(2)),
+    shares,
+    priceUsd,
+    source,
+    timestamp: Date.now(),
+  });
+  if (acc.orders.length > 60) acc.orders = acc.orders.slice(0, 60);
+
+  return {
+    ok: true,
+    shares,
+    message: `Executed Paper ${side.toUpperCase()} — ${shares.toFixed(5)} ${symbol} at $${priceUsd.toFixed(2)} (Cash left: $${acc.paperCashUsd.toFixed(2)}).`,
+  };
+}

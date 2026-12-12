@@ -1,0 +1,45 @@
+import { NextRequest, NextResponse } from "next/server";
+import { ensureBackgroundWorkerStarted, runServerRuleEvaluation } from "@/lib/background-worker";
+import { getOrCreateAccount, toPublicAccount } from "@/lib/store";
+
+// GET: called by Vercel Cron / Render cron-job.org every minute to evaluate all accounts 24/7
+export async function GET() {
+  ensureBackgroundWorkerStarted();
+  try {
+    const summary = await runServerRuleEvaluation();
+    return NextResponse.json({ ok: true, evaluatedAt: Date.now(), ...summary });
+  } catch (err) {
+    return NextResponse.json(
+      { ok: false, message: err instanceof Error ? err.message : "Cron evaluation failed." },
+      { status: 502 }
+    );
+  }
+}
+
+// POST: called by UI ("Check Prices Now" / "Run Due DCA Now") for a specific account
+export async function POST(req: NextRequest) {
+  ensureBackgroundWorkerStarted();
+  try {
+    const body = (await req.json()) as {
+      accountId?: string;
+      forceDueDca?: boolean;
+    };
+    const accountId = body.accountId || "paper-demo";
+    const summary = await runServerRuleEvaluation({
+      accountId,
+      forceDueDca: Boolean(body.forceDueDca),
+    });
+    const acc = getOrCreateAccount(accountId);
+    return NextResponse.json({
+      ok: true,
+      evaluatedAt: Date.now(),
+      ...summary,
+      account: toPublicAccount(acc),
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { ok: false, message: err instanceof Error ? err.message : "Rule evaluation failed." },
+      { status: 502 }
+    );
+  }
+}
