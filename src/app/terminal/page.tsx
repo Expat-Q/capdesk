@@ -12,7 +12,7 @@ import { GuardrailsModal } from "@/components/terminal/GuardrailsModal";
 import { StockDropdown } from "@/components/terminal/StockDropdown";
 import { EcosystemStrip } from "@/components/terminal/EcosystemStrip";
 import { useVeilAgent } from "@/context/VeilAgentContext";
-import type { LiveStockTicker, StockMarketSnapshot } from "@/lib/coingecko";
+import { CHART_CURRENCIES, type LiveStockTicker, type StockMarketSnapshot } from "@/lib/coingecko";
 
 function TerminalWorkspace() {
   const searchParams = useSearchParams();
@@ -38,6 +38,7 @@ function TerminalWorkspace() {
 
   const [selectedSymbol, setSelectedSymbol] = useState<string>(initialSymbol);
   const [days, setDays] = useState<1 | 7 | 30 | 90>(30);
+  const [chartCurrency, setChartCurrency] = useState<string>("USD");
   const [tickers, setTickers] = useState<LiveStockTicker[]>([]);
   const [snapshot, setSnapshot] = useState<StockMarketSnapshot | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -71,7 +72,9 @@ function TerminalWorkspace() {
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(`/api/stocks?symbol=${encodeURIComponent(selectedSymbol)}&days=${days}`);
+        const res = await fetch(
+          `/api/stocks?symbol=${encodeURIComponent(selectedSymbol)}&days=${days}&currency=${encodeURIComponent(chartCurrency)}`
+        );
         const json = await res.json();
         if (!res.ok) throw new Error(json.message || "Failed to load CoinGecko stock data.");
         if (active) setSnapshot(json.snapshot as StockMarketSnapshot);
@@ -85,7 +88,7 @@ function TerminalWorkspace() {
     return () => {
       active = false;
     };
-  }, [selectedSymbol, days]);
+  }, [selectedSymbol, days, chartCurrency]);
 
   const priceBySymbol = new Map(tickers.map((t) => [t.stock.symbol, t.priceUsd]));
   const holdingEntries = Object.values(holdings);
@@ -200,30 +203,59 @@ function TerminalWorkspace() {
                     onSelect={(sym) => setSelectedSymbol(sym)}
                   />
                   {snapshot && (
-                    <div className="font-mono text-[12px] text-inkMuted">
-                      24h Vol:{" "}
-                      <strong className="text-ink">
-                        ${(snapshot.volume24hUsd / 1e6).toFixed(2)}M
-                      </strong>
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-[12px] text-inkMuted">
+                      {snapshot.currencyCode !== "USD" && (
+                        <span>
+                          Spot ({snapshot.currencyCode}):{" "}
+                          <strong className="text-emeraldAccent">
+                            {snapshot.currencySymbol}
+                            {snapshot.displayPrice.toLocaleString("en-US", {
+                              maximumFractionDigits: 2,
+                            })}
+                          </strong>
+                        </span>
+                      )}
+                      <span>
+                        24h Vol:{" "}
+                        <strong className="text-ink">
+                          {snapshot.currencySymbol}
+                          {(snapshot.displayVolume24h / 1e6).toFixed(2)}M
+                        </strong>
+                      </span>
                     </div>
                   )}
                 </div>
 
-                <div className="inline-flex rounded-control border border-borderSubtle bg-obsidian p-0.5 font-mono text-[11px] self-start sm:self-center">
-                  {([1, 7, 30, 90] as const).map((d) => (
-                    <button
-                      key={d}
-                      type="button"
-                      onClick={() => setDays(d)}
-                      className={`rounded-[3px] px-3 py-1.5 font-semibold uppercase ${
-                        days === d
-                          ? "bg-emeraldAccent text-[#06140F]"
-                          : "text-inkMuted hover:text-ink"
-                      }`}
-                    >
-                      {d}D
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+                  <select
+                    aria-label="Chart Display Currency"
+                    value={chartCurrency}
+                    onChange={(e) => setChartCurrency(e.target.value)}
+                    className="rounded-control border border-borderSubtle bg-obsidian px-2.5 py-1.5 font-mono text-[11px] font-semibold text-ink focus:border-emeraldAccent focus:outline-none"
+                  >
+                    {CHART_CURRENCIES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.code} ({c.symbol})
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="inline-flex rounded-control border border-borderSubtle bg-obsidian p-0.5 font-mono text-[11px]">
+                    {([1, 7, 30, 90] as const).map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => setDays(d)}
+                        className={`rounded-[3px] px-3 py-1.5 font-semibold uppercase ${
+                          days === d
+                            ? "bg-emeraldAccent text-[#06140F]"
+                            : "text-inkMuted hover:text-ink"
+                        }`}
+                      >
+                        {d}D
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
@@ -237,9 +269,15 @@ function TerminalWorkspace() {
                     </div>
                   </div>
                   <div className="rounded-control border border-borderSubtle bg-obsidian p-3">
-                    <div className="font-mono text-[10px] uppercase text-inkMuted">SMA-20</div>
+                    <div className="font-mono text-[10px] uppercase text-inkMuted">
+                      SMA-20 ({snapshot.currencyCode})
+                    </div>
                     <div className="mt-1 font-mono text-[16px] font-bold tabular-nums text-ink">
-                      ${snapshot.sma20.toFixed(2)}
+                      {snapshot.currencySymbol}
+                      {snapshot.sma20.toLocaleString("en-US", {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
                     </div>
                   </div>
                   <div className="rounded-control border border-borderSubtle bg-obsidian p-3">

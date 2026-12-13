@@ -8,11 +8,40 @@ export interface OhlcCandle {
   close: number;
 }
 
+export interface ChartCurrency {
+  code: string;
+  cgKey: string;
+  symbol: string;
+}
+
+export const CHART_CURRENCIES: ChartCurrency[] = [
+  { code: "USD", cgKey: "usd", symbol: "$" },
+  { code: "NGN", cgKey: "ngn", symbol: "₦" },
+  { code: "EUR", cgKey: "eur", symbol: "€" },
+  { code: "GBP", cgKey: "gbp", symbol: "£" },
+  { code: "INR", cgKey: "inr", symbol: "₹" },
+  { code: "BRL", cgKey: "brl", symbol: "R$" },
+  { code: "ARS", cgKey: "ars", symbol: "ARS$" },
+  { code: "TRY", cgKey: "try", symbol: "₺" },
+  { code: "PHP", cgKey: "php", symbol: "₱" },
+  { code: "MXN", cgKey: "mxn", symbol: "MX$" },
+];
+
+export function resolveChartCurrency(code?: string | null): ChartCurrency {
+  const upper = (code ?? "USD").toUpperCase();
+  return CHART_CURRENCIES.find((c) => c.code === upper) ?? CHART_CURRENCIES[0];
+}
+
 export interface StockMarketSnapshot {
   stock: StockMeta;
+  currencyCode: string;
+  currencySymbol: string;
+  fxRate: number;
   priceUsd: number;
+  displayPrice: number;
   change24hPct: number;
   volume24hUsd: number;
+  displayVolume24h: number;
   marketCapUsd: number;
   high24hUsd: number;
   low24hUsd: number;
@@ -133,20 +162,41 @@ export async function fetchAllStockTickers(): Promise<LiveStockTicker[]> {
   return result;
 }
 
+async function fetchUsdToFiatRate(cgKey: string): Promise<number> {
+  if (cgKey === "usd") return 1;
+  const cacheKey = `fx-rate:${cgKey}`;
+  const cached = getCached<number>(cacheKey);
+  if (cached) return cached;
+
+  const { baseUrl, headers } = getCoinGeckoConfig();
+  const res = await fetch(`${baseUrl}/simple/price?ids=usd-coin&vs_currencies=${cgKey}`, {
+    headers,
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) return 1;
+  const json = (await res.json()) as Record<string, Record<string, number>>;
+  const rate = Number(json["usd-coin"]?.[cgKey] ?? 1);
+  if (rate > 0) setCached(cacheKey, rate, 60_000);
+  return rate > 0 ? rate : 1;
+}
+
 export async function fetchStockMarketSnapshot(
   stock: StockMeta,
-  days: 1 | 7 | 30 | 90 = 30
+  days: 1 | 7 | 30 | 90 = 30,
+  currencyCode = "USD"
 ): Promise<StockMarketSnapshot> {
-  const cacheKey = `snapshot:${stock.id}:${days}`;
+  const cur = resolveChartCurrency(currencyCode);
+  const cacheKey = `snapshot:${stock.id}:${days}:${cur.cgKey}`;
   const cached = getCached<StockMarketSnapshot>(cacheKey);
   if (cached) return cached;
 
   const { baseUrl, headers } = getCoinGeckoConfig();
-  const ohlcPath = `/coins/${stock.id}/ohlc?vs_currency=usd&days=${days}`;
+  const ohlcPath = `/coins/${stock.id}/ohlc?vs_currency=${cur.cgKey}&days=${days}`;
 
-  const [tickers, ohlcRes] = await Promise.all([
+  const [tickers, ohlcRes, fxRate] = await Promise.all([
     fetchAllStockTickers(),
     fetch(`${baseUrl}${ohlcPath}`, { headers, signal: AbortSignal.timeout(10000) }),
+    fetchUsdToFiatRate(cur.cgKey),
   ]);
 
   if (!ohlcRes.ok) {
@@ -167,23 +217,31 @@ export async function fetchStockMarketSnapshot(
   const ticker = tickers.find((t) => t.stock.id === stock.id);
   const closes = candles.map((c) => c.close);
   const lastClose = closes[closes.length - 1] ?? 0;
-  const priceUsd = ticker?.priceUsd || lastClose;
+  const priceUsd = ticker?.priceUsd || (fxRate > 0 ? lastClose / fxRate : lastClose);
+  const displayPrice = cur.cgKey === "usd" ? priceUsd : Number((priceUsd * fxRate).toFixed(2));
   const change24hPct = ticker?.change24hPct ?? 0;
   const rsi14 = computeRsi14(closes);
   const sma20 = computeSma(closes, 20);
 
+  const comparePrice = cur.cgKey === "usd" ? priceUsd : lastClose || displayPrice;
   const trend: "bullish" | "bearish" | "neutral" =
-    priceUsd > sma20 * 1.005 ? "bullish" : priceUsd < sma20 * 0.995 ? "bearish" : "neutral";
+    comparePrice > sma20 * 1.005 ? "bullish" : comparePrice < sma20 * 0.995 ? "bearish" : "neutral";
 
   const absChange = Math.abs(change24hPct);
   const volatilityRisk: "normal" | "elevated" | "extreme" =
     absChange >= 8 ? "extreme" : absChange >= 4 ? "elevated" : "normal";
 
+  const volume24hUsd = ticker?.volume24hUsd ?? 0;
   const snapshot: StockMarketSnapshot = {
     stock,
+    currencyCode: cur.code,
+    currencySymbol: cur.symbol,
+    fxRate,
     priceUsd,
+    displayPrice,
     change24hPct,
-    volume24hUsd: ticker?.volume24hUsd ?? 0,
+    volume24hUsd,
+    displayVolume24h: volume24hUsd * fxRate,
     marketCapUsd: ticker?.marketCapUsd ?? 0,
     high24hUsd: ticker?.high24hUsd ?? priceUsd,
     low24hUsd: ticker?.low24hUsd ?? priceUsd,
