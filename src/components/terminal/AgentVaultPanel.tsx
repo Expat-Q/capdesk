@@ -20,6 +20,7 @@ import {
   X,
   AlertTriangle,
   QrCode,
+  Lock,
 } from "lucide-react";
 import { useVeilAgent } from "@/context/VeilAgentContext";
 import { USDC_MINT } from "@/lib/stocks";
@@ -206,7 +207,19 @@ export function AgentVaultPanel() {
         </p>
       </div>
 
-      {!agentVault ? (
+      {!connected || !publicKey ? (
+        <div className="rounded-control border border-amberWarn/35 bg-obsidian p-4 space-y-2 text-center">
+          <div className="inline-flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase text-amberWarn">
+            <Lock className="h-3.5 w-3.5" />
+            Solana Wallet Required
+          </div>
+          <p className="text-[12px] leading-relaxed text-inkMuted">
+            Connect your <strong className="text-ink">Phantom, Solflare, or Backpack</strong> wallet
+            in the top bar to provision your personal Scoped Agent Vault. Your vault is bound 1:1 to
+            your Solana wallet so funds can never be lost or shared.
+          </p>
+        </div>
+      ) : !agentVault ? (
         <button
           type="button"
           disabled={busy}

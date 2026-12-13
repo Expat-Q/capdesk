@@ -4,7 +4,7 @@ import React from "react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
-import { ShieldCheck, Snowflake } from "lucide-react";
+import { ShieldCheck, Snowflake, Lock } from "lucide-react";
 import { useVeilAgent } from "@/context/VeilAgentContext";
 
 const WalletMultiButton = dynamic(
@@ -14,7 +14,7 @@ const WalletMultiButton = dynamic(
 
 export function TopNav() {
   const pathname = usePathname();
-  const { executionMode, setExecutionMode, policy, paperCashUsd } = useVeilAgent();
+  const { executionMode, setExecutionMode, isWalletConnected, policy, paperCashUsd } = useVeilAgent();
 
   return (
     <header className="sticky top-0 z-30 border-b border-borderSubtle bg-panel/95 backdrop-blur">
@@ -73,13 +73,22 @@ export function TopNav() {
             </button>
             <button
               type="button"
+              disabled={!isWalletConnected}
+              title={
+                isWalletConnected
+                  ? "Switch to Live Solana Mainnet execution"
+                  : "Connect your Solana wallet first to enable Live Solana mode"
+              }
               onClick={() => setExecutionMode("live")}
-              className={`rounded-[3px] px-2.5 py-1 font-semibold uppercase transition-colors ${
+              className={`inline-flex items-center gap-1 rounded-[3px] px-2.5 py-1 font-semibold uppercase transition-colors ${
                 executionMode === "live"
                   ? "bg-emeraldAccent text-[#06140F]"
-                  : "text-inkMuted hover:text-ink"
+                  : isWalletConnected
+                  ? "text-inkMuted hover:text-ink"
+                  : "text-inkMuted/45 cursor-not-allowed"
               }`}
             >
+              {!isWalletConnected && <Lock className="h-3 w-3" />}
               Live Solana
             </button>
           </div>

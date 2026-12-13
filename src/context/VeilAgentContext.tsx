@@ -57,6 +57,7 @@ const DEFAULT_WELCOME_MESSAGE: CopilotChatItem = {
 
 interface VeilAgentContextValue {
   accountId: string;
+  isWalletConnected: boolean;
   loadingAccount: boolean;
   displayCurrency: string;
   currencySymbol: string;
@@ -125,7 +126,29 @@ const VeilAgentContext = createContext<VeilAgentContextValue | null>(null);
 
 export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
   const { publicKey } = useWallet();
-  const accountId = publicKey ? publicKey.toBase58() : "paper-demo";
+  const [guestId, setGuestId] = useState<string>("paper-demo");
+
+  useEffect(() => {
+    try {
+      const existing = window.localStorage.getItem("capdesk_guest_id");
+      if (existing && existing.startsWith("guest_")) {
+        setGuestId(existing);
+        return;
+      }
+      const fresh = `guest_${
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID().slice(0, 12)
+          : Math.random().toString(36).slice(2, 14)
+      }`;
+      window.localStorage.setItem("capdesk_guest_id", fresh);
+      setGuestId(fresh);
+    } catch {
+      // Fallback to paper-demo if storage is blocked
+    }
+  }, []);
+
+  const isWalletConnected = Boolean(publicKey);
+  const accountId = publicKey ? publicKey.toBase58() : guestId;
 
   const [account, setAccount] = useState<PublicAccountState | null>(null);
   const [loadingAccount, setLoadingAccount] = useState<boolean>(true);
@@ -250,9 +273,10 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
 
   const setExecutionMode = useCallback(
     async (mode: "paper" | "live") => {
+      if (mode === "live" && !isWalletConnected) return;
       await postAccountAction("SET_MODE", { mode });
     },
-    [postAccountAction]
+    [postAccountAction, isWalletConnected]
   );
 
   const updatePolicy = useCallback(
@@ -367,6 +391,7 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
   }, [accountId]);
 
   const provisionVault = useCallback(async () => {
+    if (!isWalletConnected) return;
     const res = await fetch("/api/vault", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -375,7 +400,7 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
     const json = await res.json();
     if (json.account) setAccount(json.account as PublicAccountState);
     if (json.balances) setVaultBalances(json.balances as VaultBalances);
-  }, [accountId]);
+  }, [accountId, isWalletConnected]);
 
   const sweepVaultSol = useCallback(async () => {
     const res = await fetch("/api/vault", {
@@ -402,13 +427,14 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
     <VeilAgentContext.Provider
       value={{
         accountId,
+        isWalletConnected,
         loadingAccount,
         displayCurrency: curMeta.code,
         currencySymbol: curMeta.symbol,
         fxRate,
         setDisplayCurrency,
         formatMoney,
-        executionMode: account?.executionMode ?? "paper",
+        executionMode: isWalletConnected ? (account?.executionMode ?? "paper") : "paper",
         paperCashUsd: account?.paperCashUsd ?? 10000,
         holdings: account?.holdings ?? {},
         rules: account?.rules ?? [],

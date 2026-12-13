@@ -52,6 +52,21 @@ export async function POST(req: NextRequest) {
     };
 
     const accountId = body.accountId || "paper-demo";
+    const isRealWallet =
+      accountId !== "paper-demo" &&
+      !accountId.startsWith("guest_") &&
+      /^[1-9A-HJ-NP-Za-km-z]{32,48}$/.test(accountId);
+
+    if (!isRealWallet) {
+      return NextResponse.json(
+        {
+          error: "WALLET_REQUIRED",
+          message: "Connect your Solana wallet first to provision or operate a Live Agent Vault.",
+        },
+        { status: 401 }
+      );
+    }
+
     const acc = await loadAccountFromCloud(accountId);
 
     if (body.action === "PROVISION") {

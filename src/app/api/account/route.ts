@@ -35,6 +35,20 @@ export async function POST(req: NextRequest) {
     const p = body.payload ?? {};
 
     if (body.action === "SET_MODE") {
+      const isRealWallet =
+        accountId !== "paper-demo" &&
+        !accountId.startsWith("guest_") &&
+        /^[1-9A-HJ-NP-Za-km-z]{32,48}$/.test(accountId);
+      if (p.mode === "live" && !isRealWallet) {
+        return NextResponse.json(
+          {
+            error: "WALLET_REQUIRED",
+            message: "Connect your Solana wallet first to enable Live Solana mode.",
+            account: toPublicAccount(acc),
+          },
+          { status: 401 }
+        );
+      }
       acc.executionMode = p.mode === "live" ? "live" : "paper";
       appendLog(acc, {
         source: "manual",
