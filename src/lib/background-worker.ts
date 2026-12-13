@@ -3,9 +3,10 @@ import { evaluateActiveRules, type RuleEvalDecision } from "./rule-evaluator";
 import {
   appendLog,
   applyPaperOrderOnAccount,
+  ensureCloudStoreHydrated,
   getAllAccounts,
-  getOrCreateAccount,
-  saveAccount,
+  loadAccountFromCloud,
+  saveAccountToCloud,
   type AccountState,
 } from "./store";
 import { executeAutonomousVaultSwap } from "./agent-vault";
@@ -20,9 +21,13 @@ export async function runServerRuleEvaluation(params?: {
   quarantinedCount: number;
   decisions: Array<{ accountId: string; decision: RuleEvalDecision }>;
 }> {
-  const accounts: AccountState[] = params?.accountId
-    ? [getOrCreateAccount(params.accountId)]
-    : getAllAccounts();
+  let accounts: AccountState[];
+  if (params?.accountId) {
+    accounts = [await loadAccountFromCloud(params.accountId)];
+  } else {
+    await ensureCloudStoreHydrated();
+    accounts = getAllAccounts();
+  }
 
   const accountsWithRules = accounts.filter((a) => a.rules.some((r) => r.active));
   if (accountsWithRules.length === 0) {
@@ -195,7 +200,7 @@ export async function runServerRuleEvaluation(params?: {
       }
     }
 
-    saveAccount(acc);
+    await saveAccountToCloud(acc);
   }
 
   return {

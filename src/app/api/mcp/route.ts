@@ -6,9 +6,10 @@ import { findStock, SOLANA_STOCKS, USDC_MINT } from "@/lib/stocks";
 import {
   appendLog,
   applyPaperOrderOnAccount,
+  ensureCloudStoreHydrated,
   findAccountByMcpKey,
-  getOrCreateAccount,
-  saveAccount,
+  loadAccountFromCloud,
+  saveAccountToCloud,
   toPublicAccount,
 } from "@/lib/store";
 import { executeAutonomousVaultSwap } from "@/lib/agent-vault";
@@ -99,8 +100,9 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   ensureBackgroundWorkerStarted();
   try {
+    await ensureCloudStoreHydrated();
     const apiKey = req.headers.get("x-capdesk-api-key") ?? "";
-    const acc = (apiKey ? findAccountByMcpKey(apiKey) : undefined) ?? getOrCreateAccount("paper-demo");
+    const acc = (apiKey ? findAccountByMcpKey(apiKey) : undefined) ?? (await loadAccountFromCloud("paper-demo"));
 
     const rpc = (await req.json()) as {
       jsonrpc?: string;
@@ -204,7 +206,7 @@ export async function POST(req: NextRequest) {
             level: "warn",
             message: `MCP ${side.toUpperCase()} $${amountUsd} ${stock.symbol} blocked/quarantined: ${guard.reasons.join(" ")}`,
           });
-          saveAccount(acc);
+          await saveAccountToCloud(acc);
           return NextResponse.json({
             jsonrpc: "2.0",
             id,
@@ -232,7 +234,7 @@ export async function POST(req: NextRequest) {
             level: fill.ok ? "success" : "warn",
             message: `MCP Autonomous Trade: ${fill.message}`,
           });
-          saveAccount(acc);
+          await saveAccountToCloud(acc);
           return NextResponse.json({
             jsonrpc: "2.0",
             id,
@@ -287,7 +289,7 @@ export async function POST(req: NextRequest) {
           level: "success",
           message: `MCP Live Solana Vault Swap: ${side.toUpperCase()} $${amountUsd} ${stock.symbol} (${swap.txSig.slice(0, 8)}...).`,
         });
-        saveAccount(acc);
+        await saveAccountToCloud(acc);
         return NextResponse.json({
           jsonrpc: "2.0",
           id,
@@ -333,7 +335,7 @@ export async function POST(req: NextRequest) {
           createdAt: Date.now(),
         });
         appendLog(acc, { source: "mcp", level: "info", message: `MCP created rule: ${summary}` });
-        saveAccount(acc);
+        await saveAccountToCloud(acc);
 
         return NextResponse.json({
           jsonrpc: "2.0",

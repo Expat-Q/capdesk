@@ -25,6 +25,9 @@ export interface LlmAgentResult {
 
 export async function runGeminiStockAgent(params: {
   prompt: string;
+  history?: Array<{ role: "user" | "agent"; text: string }>;
+  currencyCode?: string;
+  fxRate?: number;
   tickers: LiveStockTicker[];
   focusedTechnicals?: {
     symbol: string;
@@ -40,21 +43,31 @@ export async function runGeminiStockAgent(params: {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
 
+  const currencyCode = (params.currencyCode || "USD").toUpperCase();
+  const fxRate = params.fxRate && params.fxRate > 0 ? params.fxRate : 1;
+  const isLocal = currencyCode !== "USD" && fxRate > 0;
+
   const marketLines = params.tickers
-    .map(
-      (t) =>
-        `- ${t.stock.symbol} (${t.stock.company}, ${t.stock.sector}): $${t.priceUsd.toFixed(2)}, 24h: ${t.change24hPct >= 0 ? "+" : ""}${t.change24hPct.toFixed(2)}%, 24h Vol: $${(t.volume24hUsd / 1e6).toFixed(2)}M`
-    )
+    .map((t) => {
+      const localPart = isLocal
+        ? ` (~${(t.priceUsd * fxRate).toLocaleString("en-US", { maximumFractionDigits: 2 })} ${currencyCode})`
+        : "";
+      return `- ${t.stock.symbol} (${t.stock.company}, ${t.stock.sector}): $${t.priceUsd.toFixed(2)}${localPart}, 24h: ${t.change24hPct >= 0 ? "+" : ""}${t.change24hPct.toFixed(2)}%, 24h Vol: $${(t.volume24hUsd / 1e6).toFixed(2)}M`;
+    })
     .join("\n");
 
   const techBlock = params.focusedTechnicals
     ? `\nDetailed CoinGecko 30D Technicals for ${params.focusedTechnicals.symbol}: RSI-14 = ${params.focusedTechnicals.rsi14}, SMA-20 = $${params.focusedTechnicals.sma20.toFixed(2)}, Trend = ${params.focusedTechnicals.trend}, Volatility Risk = ${params.focusedTechnicals.volatilityRisk}.`
     : "";
 
-  const systemInstruction = `You are CapDesk, a sharp, concise AI Trading Copilot for Solana tokenized U.S. stocks (xStocks), powered by live CoinGecko API market data and Jupiter Swap v1.
+  const currencyBlock = isLocal
+    ? `\nUSER DISPLAY CURRENCY: ${currencyCode} (CoinGecko live FX: 1 USD = ${fxRate} ${currencyCode}). When quoting prices or amounts in "reply", show ${currencyCode} (and optionally USD). In the JSON "action" object, ALWAYS convert amounts to USD for amountUsd, triggerPriceUsd, and limitUsd (divide ${currencyCode} amount by ${fxRate}).`
+    : `\nUSER DISPLAY CURRENCY: USD.`;
+
+  const systemInstruction = `You are CapDesk, an intelligent, conversational AI Trading Copilot for Solana tokenized U.S. stocks (xStocks), powered by live CoinGecko API market data and Jupiter Swap v1.
 
 LIVE COINGECKO SOLANA XSTOCKS DATA (REAL-TIME):
-${marketLines}${techBlock}
+${marketLines}${techBlock}${currencyBlock}
 
 ACTIVE USER GUARDRAIL POLICY:
 - Per-Tx Auto-Approve Ceiling: $${params.policy.perTxQuarantineMaxUsd} (orders above this are quarantined for Human-in-the-Loop approval)
@@ -65,9 +78,10 @@ ACTIVE USER GUARDRAIL POLICY:
 ${params.portfolioSummary ? `\nUSER PORTFOLIO CONTEXT:\n${params.portfolioSummary}` : ""}
 
 RULES:
-1. Always ground your answer in the exact live CoinGecko numbers above. Never invent prices.
-2. Keep replies crisp, plain-English, and actionable (2-5 sentences max unless comparing multiple stocks).
-3. You MUST respond with valid JSON matching this exact schema:
+1. Understand natural language, follow-up references ("it", "that one", "same amount", "actually make it $15"), typos, and multi-turn context from the conversation history.
+2. Always ground your answer in the exact live CoinGecko numbers above. Never invent prices or tickers. Supported xStocks are strictly: NVDAx, SPYx, AAPLx, TSLAx, MSFTx, AMZNx, GOOGLx, METAx.
+3. Keep replies crisp, helpful, plain-English, and actionable (2-5 sentences max unless comparing multiple stocks).
+4. You MUST respond with valid JSON matching this exact schema:
 {
   "reply": "Your concise plain-English response citing exact CoinGecko numbers.",
   "action": {
@@ -84,7 +98,22 @@ RULES:
     "freeze": boolean
   }
 }
-4. Only set action.type != "NONE" when the user explicitly asks to execute a trade, create a DCA/dip-buy/take-profit rule, change a limit, or freeze/unfreeze.`;
+5. Only set action.type != "NONE" when the user clearly intends to execute a trade, create a DCA/dip-buy/take-profit rule, change a spend limit, or freeze/unfreeze. If they are asking a question ("should I buy?", "compare X vs Y", "what's my balance?", "how does this work?"), set action.type = "NONE" and answer thoughtfully.
+6. If the user says "buy it" or "DCA $20 into it" referring to a stock discussed in previous messages, resolve the exact stock symbol from conversation history!`;
+
+  // Build multi-turn Gemini contents array from recent chat history
+  const contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }> = [];
+  if (params.history && params.history.length > 0) {
+    for (const turn of params.history.slice(-8)) {
+      const text = (turn.text || "").trim();
+      if (!text) continue;
+      contents.push({
+        role: turn.role === "user" ? "user" : "model",
+        parts: [{ text: text.slice(0, 600) }],
+      });
+    }
+  }
+  contents.push({ role: "user", parts: [{ text: params.prompt }] });
 
   const modelsToTry = [
     process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash",
@@ -102,10 +131,10 @@ RULES:
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           system_instruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: "user", parts: [{ text: params.prompt }] }],
+          contents,
           generationConfig: {
             temperature: 0.25,
-            maxOutputTokens: 512,
+            maxOutputTokens: 600,
             responseMimeType: "application/json",
           },
         }),

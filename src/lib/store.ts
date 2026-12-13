@@ -99,7 +99,7 @@ export interface PublicAccountState extends Omit<AccountState, "agentVault"> {
 
 const DATA_DIR = path.join(process.cwd(), ".veilsol-data");
 const DATA_FILE = path.join(DATA_DIR, "accounts.json");
-const REDIS_KEY = "capdesk:accounts:v1";
+const REDIS_HASH_KEY = "capdesk:accounts:v2";
 
 function getRedisConfig(): { url: string; token: string } | null {
   const url = (
@@ -114,62 +114,99 @@ function getRedisConfig(): { url: string; token: string } | null {
   return url && token ? { url, token } : null;
 }
 
-const globalStore = globalThis as unknown as {
-  __capdeskAccounts?: Map<string, AccountState>;
-  __capdeskLoaded?: boolean;
-  __capdeskCloudHydrated?: boolean;
-  __capdeskPendingFlush?: Promise<void>;
-};
-
-export async function ensureCloudStoreHydrated(): Promise<void> {
-  if (globalStore.__capdeskCloudHydrated) return;
+async function redisCommand<T = unknown>(command: (string | number)[]): Promise<T | null> {
   const redis = getRedisConfig();
-  if (!redis) {
-    globalStore.__capdeskCloudHydrated = true;
-    return;
-  }
+  if (!redis) return null;
   try {
-    const res = await fetch(`${redis.url}/get/${encodeURIComponent(REDIS_KEY)}`, {
-      headers: { Authorization: `Bearer ${redis.token}` },
-      cache: "no-store",
-    });
-    if (res.ok) {
-      const json = (await res.json()) as { result?: string | null };
-      if (json.result) {
-        const parsed = JSON.parse(json.result) as Record<string, AccountState>;
-        const map = getMap();
-        for (const [k, v] of Object.entries(parsed)) {
-          map.set(k, v);
-        }
-      }
-    }
-  } catch {
-    // Non-fatal: continue with local/in-memory store
-  } finally {
-    globalStore.__capdeskCloudHydrated = true;
-  }
-}
-
-export async function flushCloudStore(): Promise<void> {
-  const redis = getRedisConfig();
-  if (!redis) return;
-  try {
-    const obj: Record<string, AccountState> = {};
-    for (const [k, v] of getMap().entries()) {
-      obj[k] = v;
-    }
-    await fetch(`${redis.url}/set/${encodeURIComponent(REDIS_KEY)}`, {
+    const res = await fetch(redis.url, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${redis.token}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify(JSON.stringify(obj)),
+      body: JSON.stringify(command),
       cache: "no-store",
     });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { result?: T };
+    return json.result ?? null;
   } catch {
-    // Non-fatal
+    return null;
   }
+}
+
+const globalStore = globalThis as unknown as {
+  __capdeskAccounts?: Map<string, AccountState>;
+  __capdeskLoaded?: boolean;
+};
+
+/**
+ * Always reads the latest authoritative state for a single accountId from Upstash Redis
+ * (prevents stale warm-lambda overwrites and guarantees Agent Vault keys never disappear).
+ */
+export async function loadAccountFromCloud(accountId = "paper-demo"): Promise<AccountState> {
+  const cleanId = (accountId || "paper-demo").trim() || "paper-demo";
+  const raw = await redisCommand<string>(["HGET", REDIS_HASH_KEY, cleanId]);
+  if (typeof raw === "string" && raw.length > 2) {
+    try {
+      const parsed = JSON.parse(raw) as AccountState;
+      if (parsed && parsed.accountId) {
+        getMap().set(cleanId, parsed);
+        return parsed;
+      }
+    } catch {
+      // ignore malformed entry
+    }
+  }
+  const acc = getOrCreateAccount(cleanId);
+  if (getRedisConfig()) {
+    await saveAccountToCloud(acc);
+  }
+  return acc;
+}
+
+/**
+ * Strictly awaited per-account save to Upstash Redis + local disk fallback.
+ * MUST be awaited before returning any mutating API response on Vercel Serverless.
+ */
+export async function saveAccountToCloud(acc: AccountState): Promise<void> {
+  acc.updatedAt = Date.now();
+  getMap().set(acc.accountId, acc);
+  persistStore();
+  if (getRedisConfig()) {
+    await redisCommand(["HSET", REDIS_HASH_KEY, acc.accountId, JSON.stringify(acc)]);
+  }
+}
+
+/**
+ * Loads ALL accounts from Upstash Redis (used by 24/7 cron & MCP API key lookup).
+ */
+export async function ensureCloudStoreHydrated(): Promise<void> {
+  if (!getRedisConfig()) return;
+  const flat = await redisCommand<string[]>(["HGETALL", REDIS_HASH_KEY]);
+  if (!Array.isArray(flat) || flat.length === 0) return;
+  const map = getMap();
+  for (let i = 0; i < flat.length; i += 2) {
+    const key = flat[i];
+    const val = flat[i + 1];
+    if (!key || !val) continue;
+    try {
+      const parsed = JSON.parse(val) as AccountState;
+      if (parsed && parsed.accountId) {
+        map.set(key, parsed);
+      }
+    } catch {
+      // skip malformed
+    }
+  }
+}
+
+export async function flushCloudStore(): Promise<void> {
+  if (!getRedisConfig()) return;
+  const entries = Array.from(getMap().entries());
+  await Promise.all(
+    entries.map(([id, acc]) => redisCommand(["HSET", REDIS_HASH_KEY, id, JSON.stringify(acc)]))
+  );
 }
 
 function getMap(): Map<string, AccountState> {
@@ -204,10 +241,7 @@ export function persistStore() {
     }
     fs.writeFileSync(DATA_FILE, JSON.stringify(obj, null, 2), "utf8");
   } catch {
-    // On read-only serverless fs, cloud Redis + in-memory store handle persistence
-  }
-  if (getRedisConfig()) {
-    globalStore.__capdeskPendingFlush = flushCloudStore();
+    // On read-only serverless fs, awaited saveAccountToCloud() handles Upstash Redis persistence
   }
 }
 

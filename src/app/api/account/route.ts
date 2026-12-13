@@ -3,9 +3,8 @@ import {
   appendLog,
   applyPaperOrderOnAccount,
   createDefaultAccount,
-  ensureCloudStoreHydrated,
-  getOrCreateAccount,
-  saveAccount,
+  loadAccountFromCloud,
+  saveAccountToCloud,
   toPublicAccount,
   type StoredRule,
 } from "@/lib/store";
@@ -17,15 +16,13 @@ import {
 } from "@/lib/guardrails";
 
 export async function GET(req: NextRequest) {
-  await ensureCloudStoreHydrated();
   ensureBackgroundWorkerStarted();
   const accountId = req.nextUrl.searchParams.get("accountId") || "paper-demo";
-  const acc = getOrCreateAccount(accountId);
+  const acc = await loadAccountFromCloud(accountId);
   return NextResponse.json({ account: toPublicAccount(acc) });
 }
 
 export async function POST(req: NextRequest) {
-  await ensureCloudStoreHydrated();
   ensureBackgroundWorkerStarted();
   try {
     const body = (await req.json()) as {
@@ -34,7 +31,7 @@ export async function POST(req: NextRequest) {
       payload?: Record<string, unknown>;
     };
     const accountId = body.accountId || "paper-demo";
-    const acc = getOrCreateAccount(accountId);
+    const acc = await loadAccountFromCloud(accountId);
     const p = body.payload ?? {};
 
     if (body.action === "SET_MODE") {
@@ -44,7 +41,7 @@ export async function POST(req: NextRequest) {
         level: "info",
         message: `Switched execution mode to ${acc.executionMode === "live" ? "Live Solana (Scoped Agent Vault)" : "Paper Sandbox ($10k)"}.`,
       });
-      saveAccount(acc);
+      await saveAccountToCloud(acc);
       return NextResponse.json({ account: toPublicAccount(acc) });
     }
 
@@ -71,7 +68,7 @@ export async function POST(req: NextRequest) {
             ? "Emergency Freeze activated — all autonomous execution halted."
             : `Guardrail caps saved: $${acc.policy.perTxQuarantineMaxUsd}/tx · $${acc.policy.dailyLimitUsd}/day · $${acc.policy.weeklyLimitUsd}/wk · ±${acc.policy.maxVolatility24hPct}% vol.`,
         });
-        saveAccount(acc);
+        await saveAccountToCloud(acc);
       }
       return NextResponse.json({ account: toPublicAccount(acc) });
     }
@@ -94,7 +91,7 @@ export async function POST(req: NextRequest) {
             level: "warn",
             message: msg,
           });
-          saveAccount(acc);
+          await saveAccountToCloud(acc);
           return NextResponse.json({
             ok: false,
             blocked: true,
@@ -117,7 +114,7 @@ export async function POST(req: NextRequest) {
         level: res.ok ? "success" : "warn",
         message: res.message,
       });
-      saveAccount(acc);
+      await saveAccountToCloud(acc);
       return NextResponse.json({ ok: res.ok, message: res.message, account: toPublicAccount(acc) });
     }
 
@@ -145,7 +142,7 @@ export async function POST(req: NextRequest) {
         level: "success",
         message: `Live Solana ${side.toUpperCase()} confirmed: $${amountUsd.toFixed(2)} ${String(p.symbol ?? "")}.`,
       });
-      saveAccount(acc);
+      await saveAccountToCloud(acc);
       return NextResponse.json({ account: toPublicAccount(acc) });
     }
 
@@ -181,14 +178,14 @@ export async function POST(req: NextRequest) {
         level: "info",
         message: `Created rule: ${rule.summary} (24/7 server monitor enabled).`,
       });
-      saveAccount(acc);
+      await saveAccountToCloud(acc);
 
       // If user requested immediate first execution (or dip-buy is already in range), evaluate right away!
       if (executeImmediately || rule.kind === "dip_buy" || rule.kind === "take_profit") {
         await runServerRuleEvaluation({ accountId: acc.accountId, forceDueDca: false });
       }
 
-      const fresh = getOrCreateAccount(acc.accountId);
+      const fresh = await loadAccountFromCloud(acc.accountId);
       return NextResponse.json({ account: toPublicAccount(fresh) });
     }
 
@@ -196,7 +193,7 @@ export async function POST(req: NextRequest) {
       const id = String(p.id ?? "");
       acc.rules = acc.rules.filter((r) => r.id !== id);
       acc.pendingTriggers = acc.pendingTriggers.filter((t) => t.ruleId !== id);
-      saveAccount(acc);
+      await saveAccountToCloud(acc);
       return NextResponse.json({ account: toPublicAccount(acc) });
     }
 
@@ -216,7 +213,7 @@ export async function POST(req: NextRequest) {
         if (guard.status === "BLOCKED_FROZEN" || guard.status === "BLOCKED_CAP_EXCEEDED") {
           const msg = `Cannot approve — Hard Guardrail Block: ${guard.reasons.join(" ")}`;
           appendLog(acc, { source: "manual", level: "warn", message: msg });
-          saveAccount(acc);
+          await saveAccountToCloud(acc);
           return NextResponse.json({ ok: false, blocked: true, message: msg, account: toPublicAccount(acc) });
         }
       }
@@ -244,7 +241,7 @@ export async function POST(req: NextRequest) {
           level: "success",
           message: `HitL Approved: ${res.message}`,
         });
-        saveAccount(acc);
+        await saveAccountToCloud(acc);
       }
 
       return NextResponse.json({ ok: res.ok, message: res.message, account: toPublicAccount(acc) });
@@ -253,7 +250,7 @@ export async function POST(req: NextRequest) {
     if (body.action === "DISMISS_TRIGGER") {
       const triggerId = String(p.triggerId ?? "");
       acc.pendingTriggers = acc.pendingTriggers.filter((t) => t.id !== triggerId);
-      saveAccount(acc);
+      await saveAccountToCloud(acc);
       return NextResponse.json({ account: toPublicAccount(acc) });
     }
 
@@ -261,7 +258,7 @@ export async function POST(req: NextRequest) {
       const fresh = createDefaultAccount(acc.accountId);
       fresh.agentVault = acc.agentVault; // Preserve provisioned Solana vault!
       fresh.policy = { ...DEFAULT_GUARDRAIL_POLICY };
-      saveAccount(fresh);
+      await saveAccountToCloud(fresh);
       return NextResponse.json({ account: toPublicAccount(fresh) });
     }
 

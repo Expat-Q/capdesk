@@ -13,6 +13,47 @@ import type {
   StoredRule,
 } from "@/lib/store";
 import type { VaultBalances } from "@/lib/agent-vault";
+import type { StockMeta } from "@/lib/stocks";
+import type { JupiterQuote } from "@/lib/jupiter";
+
+export interface LiveQuotePreview {
+  side: "buy" | "sell";
+  stock: StockMeta;
+  amountUsd: number;
+  priceUsd: number;
+  quote: JupiterQuote;
+  resolved?: "signed" | "cancelled";
+}
+
+export interface QuarantineAction {
+  type: "QUARANTINE_TRADE";
+  side: "buy" | "sell";
+  stock: StockMeta;
+  amountUsd: number;
+  estimatedShares: number;
+  priceUsd: number;
+  change24hPct: number;
+  resolved?: "approved" | "rejected";
+}
+
+export interface CopilotChatItem {
+  id: string;
+  role: "user" | "agent";
+  text: string;
+  engine?: string;
+  sourceEndpoint?: string;
+  quarantine?: QuarantineAction;
+  liveQuote?: LiveQuotePreview;
+  reasons?: string[];
+  txSig?: string;
+}
+
+const DEFAULT_WELCOME_MESSAGE: CopilotChatItem = {
+  id: "welcome",
+  role: "agent",
+  engine: "Gemini LLM + CoinGecko Guarded Copilot",
+  text: 'Ask any market question (powered by Gemini + live CoinGecko data), place a guarded trade (<= $25 auto-approved, > $25 quarantined for approval), or create an automated DCA / dip-buy rule.',
+};
 
 interface VeilAgentContextValue {
   accountId: string;
@@ -75,6 +116,9 @@ interface VeilAgentContextValue {
   refreshVaultBalances: () => Promise<void>;
   sweepVaultSol: () => Promise<{ ok: boolean; message: string }>;
   resetSandbox: () => Promise<void>;
+  chatMessages: CopilotChatItem[];
+  setChatMessages: React.Dispatch<React.SetStateAction<CopilotChatItem[]>>;
+  clearChat: () => void;
 }
 
 const VeilAgentContext = createContext<VeilAgentContextValue | null>(null);
@@ -89,6 +133,50 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
   const [evaluatingRules, setEvaluatingRules] = useState<boolean>(false);
   const [displayCurrency, setDisplayCurrencyState] = useState<string>("USD");
   const [fxRate, setFxRate] = useState<number>(1);
+  const [chatMessages, setChatMessagesState] = useState<CopilotChatItem[]>([DEFAULT_WELCOME_MESSAGE]);
+
+  // Hydrate persisted Copilot chat history per accountId (survives page navigation & browser refreshes)
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(`capdesk_chat_${accountId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as CopilotChatItem[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setChatMessagesState(parsed);
+          return;
+        }
+      }
+    } catch {
+      // Ignore malformed localStorage
+    }
+    setChatMessagesState([DEFAULT_WELCOME_MESSAGE]);
+  }, [accountId]);
+
+  const setChatMessages: React.Dispatch<React.SetStateAction<CopilotChatItem[]>> = useCallback(
+    (updater) => {
+      setChatMessagesState((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        const trimmed = next.slice(-60);
+        try {
+          window.localStorage.setItem(`capdesk_chat_${accountId}`, JSON.stringify(trimmed));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return trimmed;
+      });
+    },
+    [accountId]
+  );
+
+  const clearChat = useCallback(() => {
+    const fresh = [DEFAULT_WELCOME_MESSAGE];
+    setChatMessagesState(fresh);
+    try {
+      window.localStorage.setItem(`capdesk_chat_${accountId}`, JSON.stringify(fresh));
+    } catch {
+      // Ignore
+    }
+  }, [accountId]);
 
   const curMeta = resolveChartCurrency(displayCurrency);
 
@@ -348,6 +436,9 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
         refreshVaultBalances,
         sweepVaultSol,
         resetSandbox,
+        chatMessages,
+        setChatMessages,
+        clearChat,
       }}
     >
       {children}

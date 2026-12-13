@@ -8,9 +8,8 @@ import {
 } from "@/lib/agent-vault";
 import {
   appendLog,
-  ensureCloudStoreHydrated,
-  getOrCreateAccount,
-  saveAccount,
+  loadAccountFromCloud,
+  saveAccountToCloud,
   toPublicAccount,
 } from "@/lib/store";
 import { evaluateTradeGuardrails } from "@/lib/guardrails";
@@ -19,9 +18,8 @@ import { findStock, USDC_MINT } from "@/lib/stocks";
 
 export async function GET(req: NextRequest) {
   try {
-    await ensureCloudStoreHydrated();
     const accountId = req.nextUrl.searchParams.get("accountId") || "paper-demo";
-    const acc = getOrCreateAccount(accountId);
+    const acc = await loadAccountFromCloud(accountId);
     if (!acc.agentVault) {
       return NextResponse.json({ provisioned: false, balances: null });
     }
@@ -54,7 +52,7 @@ export async function POST(req: NextRequest) {
     };
 
     const accountId = body.accountId || "paper-demo";
-    const acc = getOrCreateAccount(accountId);
+    const acc = await loadAccountFromCloud(accountId);
 
     if (body.action === "PROVISION") {
       if (!acc.agentVault) {
@@ -64,7 +62,7 @@ export async function POST(req: NextRequest) {
           level: "success",
           message: `Provisioned encrypted Scoped Agent Vault: ${acc.agentVault.publicKey.slice(0, 8)}...${acc.agentVault.publicKey.slice(-6)}`,
         });
-        saveAccount(acc);
+        await saveAccountToCloud(acc);
       }
       const balances = await fetchVaultOnChainBalances(acc.agentVault.publicKey);
       return NextResponse.json({
@@ -143,7 +141,7 @@ export async function POST(req: NextRequest) {
         level: "success",
         message: `Autonomous Vault Swap: ${side.toUpperCase()} $${amountUsd} ${stock.symbol} via ${res.routeLabel} (${res.txSig.slice(0, 8)}...).`,
       });
-      saveAccount(acc);
+      await saveAccountToCloud(acc);
 
       return NextResponse.json({ ...res, shares, account: toPublicAccount(acc) });
     }
@@ -161,7 +159,7 @@ export async function POST(req: NextRequest) {
         level: "warn",
         message: "User exported Scoped Agent Vault private key (Base58) for external wallet import.",
       });
-      saveAccount(acc);
+      await saveAccountToCloud(acc);
       return NextResponse.json({
         publicKey: acc.agentVault.publicKey,
         privateKeyBase58,
@@ -185,7 +183,7 @@ export async function POST(req: NextRequest) {
         level: "info",
         message: `Swept ${swept.sweptSol.toFixed(4)} SOL from Agent Vault back to ${dest.slice(0, 6)}... (${swept.txSig.slice(0, 8)}...).`,
       });
-      saveAccount(acc);
+      await saveAccountToCloud(acc);
       return NextResponse.json({ ...swept, account: toPublicAccount(acc) });
     }
 

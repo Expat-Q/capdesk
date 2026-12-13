@@ -2,8 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { ensureBackgroundWorkerStarted, runServerRuleEvaluation } from "@/lib/background-worker";
 import {
   ensureCloudStoreHydrated,
-  flushCloudStore,
-  getOrCreateAccount,
+  loadAccountFromCloud,
   toPublicAccount,
 } from "@/lib/store";
 
@@ -13,7 +12,6 @@ export async function GET() {
   ensureBackgroundWorkerStarted();
   try {
     const summary = await runServerRuleEvaluation();
-    await flushCloudStore();
     return NextResponse.json({ ok: true, evaluatedAt: Date.now(), ...summary });
   } catch (err) {
     return NextResponse.json(
@@ -37,8 +35,7 @@ export async function POST(req: NextRequest) {
       accountId,
       forceDueDca: Boolean(body.forceDueDca),
     });
-    await flushCloudStore();
-    const acc = getOrCreateAccount(accountId);
+    const acc = await loadAccountFromCloud(accountId);
     return NextResponse.json({
       ok: true,
       evaluatedAt: Date.now(),

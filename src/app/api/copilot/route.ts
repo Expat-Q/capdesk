@@ -9,7 +9,7 @@ import {
 } from "@/lib/guardrails";
 import { runGeminiStockAgent } from "@/lib/llm-agent";
 import { type StockMeta } from "@/lib/stocks";
-import { ensureCloudStoreHydrated, getOrCreateAccount } from "@/lib/store";
+import { loadAccountFromCloud } from "@/lib/store";
 
 async function buildTradeResponse(params: {
   engine: string;
@@ -85,10 +85,10 @@ async function buildTradeResponse(params: {
 
 export async function POST(req: NextRequest) {
   try {
-    await ensureCloudStoreHydrated();
     const body = (await req.json()) as {
       accountId?: string;
       prompt?: string;
+      history?: Array<{ role: "user" | "agent"; text: string }>;
       currencyCode?: string;
       fxRate?: number;
       policy?: GuardrailPolicy;
@@ -101,8 +101,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "EMPTY_PROMPT", message: "Prompt is required." }, { status: 400 });
     }
 
-    // Always use authoritative server-side policy & rolling spend (never trust stale client values)
-    const serverAcc = getOrCreateAccount(body.accountId || "paper-demo");
+    // Always use authoritative server-side policy & rolling spend from Upstash Redis
+    const serverAcc = await loadAccountFromCloud(body.accountId || "paper-demo");
     const policy = serverAcc.policy ?? DEFAULT_GUARDRAIL_POLICY;
     const spend = serverAcc.spend ?? { dailySpentUsd: 0, weeklySpentUsd: 0 };
     const intent = parseFastPathIntent(prompt, {
@@ -243,6 +243,9 @@ export async function POST(req: NextRequest) {
 
     const llmRes = await runGeminiStockAgent({
       prompt,
+      history: body.history,
+      currencyCode: body.currencyCode,
+      fxRate: body.fxRate,
       tickers,
       focusedTechnicals: focusedSnap
         ? {
@@ -328,6 +331,32 @@ export async function POST(req: NextRequest) {
               amountUsd: llmRes.action.amountUsd,
               triggerPriceUsd: llmRes.action.triggerPriceUsd,
               summary: `Buy $${llmRes.action.amountUsd} ${llmRes.mentionedStock.symbol} below $${llmRes.action.triggerPriceUsd.toFixed(2)}`,
+            },
+          },
+        });
+      }
+
+      if (
+        llmRes.action.type === "TAKE_PROFIT_RULE" &&
+        llmRes.mentionedStock &&
+        llmRes.action.targetPct
+      ) {
+        const snap = await fetchStockMarketSnapshot(llmRes.mentionedStock, 30);
+        const targetPrice = Number((snap.priceUsd * (1 + llmRes.action.targetPct / 100)).toFixed(2));
+        return NextResponse.json({
+          engine: engineLabel,
+          intent: { kind: "TAKE_PROFIT_RULE", stock: llmRes.mentionedStock },
+          reply: llmRes.reply,
+          action: {
+            type: "ADD_RULE",
+            rule: {
+              kind: "take_profit",
+              stockSymbol: llmRes.mentionedStock.symbol,
+              stockId: llmRes.mentionedStock.id,
+              amountUsd: 0,
+              targetPct: llmRes.action.targetPct,
+              triggerPriceUsd: targetPrice,
+              summary: `Take profit on ${llmRes.mentionedStock.symbol} at +${llmRes.action.targetPct}% ($${targetPrice})`,
             },
           },
         });

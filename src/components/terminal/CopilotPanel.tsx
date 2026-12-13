@@ -1,51 +1,16 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { VersionedTransaction } from "@solana/web3.js";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
-import { Send, ShieldAlert, CheckCircle2, XCircle, ExternalLink } from "lucide-react";
-import { useVeilAgent } from "@/context/VeilAgentContext";
+import { Send, ShieldAlert, CheckCircle2, XCircle, ExternalLink, Trash2 } from "lucide-react";
+import {
+  useVeilAgent,
+  type LiveQuotePreview,
+  type QuarantineAction,
+} from "@/context/VeilAgentContext";
 import { USDC_MINT, type StockMeta } from "@/lib/stocks";
 import type { JupiterQuote } from "@/lib/jupiter";
-
-interface LiveQuotePreview {
-  side: "buy" | "sell";
-  stock: StockMeta;
-  amountUsd: number;
-  priceUsd: number;
-  quote: JupiterQuote;
-  resolved?: "signed" | "cancelled";
-}
-
-interface QuarantineAction {
-  type: "QUARANTINE_TRADE";
-  side: "buy" | "sell";
-  stock: StockMeta;
-  amountUsd: number;
-  estimatedShares: number;
-  priceUsd: number;
-  change24hPct: number;
-  resolved?: "approved" | "rejected";
-}
-
-interface ChatItem {
-  id: string;
-  role: "user" | "agent";
-  text: string;
-  engine?: string;
-  sourceEndpoint?: string;
-  quarantine?: QuarantineAction;
-  liveQuote?: LiveQuotePreview;
-  reasons?: string[];
-  txSig?: string;
-}
-
-const QUICK_PROMPTS = [
-  "Compare NVDAx vs SPYx right now",
-  "Buy $20 SPYx now",
-  "Buy $100 TSLAx now",
-  "DCA $20 into NVDAx every 20 mins",
-];
 
 export function CopilotPanel({ onSelectStock }: { onSelectStock?: (symbol: string) => void }) {
   const { connection } = useConnection();
@@ -65,18 +30,20 @@ export function CopilotPanel({ onSelectStock }: { onSelectStock?: (symbol: strin
     executePaperOrder,
     recordLiveOrder,
     addRule,
+    chatMessages: messages,
+    setChatMessages: setMessages,
+    clearChat,
   } = useVeilAgent();
 
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
-  const [messages, setMessages] = useState<ChatItem[]>([
-    {
-      id: "welcome",
-      role: "agent",
-      engine: "Gemini LLM + CoinGecko Guarded Copilot",
-      text: 'Ask any market question (powered by Gemini + live CoinGecko data), place a guarded trade (<= $25 auto-approved, > $25 quarantined for approval), or create an automated DCA / dip-buy rule.',
-    },
-  ]);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages.length, busy]);
 
   async function prepareOrExecuteTrade(params: {
     side: "buy" | "sell";
@@ -215,6 +182,11 @@ export function CopilotPanel({ onSelectStock }: { onSelectStock?: (symbol: strin
     const clean = promptText.trim();
     if (!clean || busy) return;
 
+    const recentHistory = messages
+      .filter((m) => m.id !== "welcome")
+      .slice(-8)
+      .map((m) => ({ role: m.role, text: m.text }));
+
     setMessages((prev) => [...prev, { id: `u_${Date.now()}`, role: "user", text: clean }]);
     setInput("");
     setBusy(true);
@@ -232,6 +204,7 @@ export function CopilotPanel({ onSelectStock }: { onSelectStock?: (symbol: strin
         body: JSON.stringify({
           accountId,
           prompt: clean,
+          history: recentHistory,
           currencyCode: displayCurrency,
           fxRate,
           policy,
@@ -359,13 +332,26 @@ export function CopilotPanel({ onSelectStock }: { onSelectStock?: (symbol: strin
             </span>
           </p>
         </div>
-        <span className="rounded-control border border-borderSubtle bg-obsidian px-2 py-0.5 font-mono text-[10px] text-inkMuted">
-          Cap ≤ ${policy.perTxQuarantineMaxUsd}/tx
-        </span>
+        <div className="flex items-center gap-1.5">
+          <span className="rounded-control border border-borderSubtle bg-obsidian px-2 py-0.5 font-mono text-[10px] text-inkMuted">
+            Cap ≤ ${policy.perTxQuarantineMaxUsd}/tx
+          </span>
+          {messages.length > 1 && (
+            <button
+              type="button"
+              onClick={clearChat}
+              title="Clear chat history"
+              className="inline-flex items-center gap-1 rounded-control border border-borderSubtle bg-obsidian px-2 py-0.5 font-mono text-[10px] text-inkMuted hover:border-red-500/40 hover:text-red-400 transition-colors"
+            >
+              <Trash2 className="h-3 w-3" />
+              Clear
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Messages */}
-      <div className="flex-1 space-y-3 overflow-y-auto p-4">
+      <div ref={scrollRef} className="flex-1 space-y-3 overflow-y-auto p-4">
         {messages.map((m) => (
           <div
             key={m.id}

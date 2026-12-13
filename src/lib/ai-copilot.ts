@@ -101,17 +101,33 @@ function extractAmountUsd(text: string, ctx?: CurrencyContext): number | null {
 export function parseFastPathIntent(rawPrompt: string, ctx?: CurrencyContext): CopilotIntent {
   const text = rawPrompt.trim();
   const lower = text.toLowerCase();
+  const stock = extractStockFromText(text);
+
+  // Never let FastPath regex hijack questions, advice, comparisons, or conversational follow-ups!
+  // Route them directly to Tier-2 Gemini 2.5 Flash with live CoinGecko data + conversation history.
+  const isQuestionOrAdvisory =
+    text.includes("?") ||
+    /^(should\s+i|what|why|how|compare|explain|tell\s+me|which|can\s+you|is\s+it|would\s+it|do\s+you|could\s+you|recommend|suggest|best|analy[sz]e|is\s+[a-z]+\s+a\s+good)\b/i.test(
+      lower
+    ) ||
+    /\b(should\s+i|worth\s+buying|good\s+time\s+to|thoughts\s+on|opinion\s+on|compare|versus|\bvs\.?\b)\b/i.test(
+      lower
+    );
+
+  if (isQuestionOrAdvisory) {
+    return stock ? { kind: "ANALYZE", stock } : { kind: "HELP" };
+  }
 
   // Emergency freeze / unfreeze
-  if (/\bunfreeze\b|\bresume\s+trading\b/.test(lower)) {
+  if (/^(please\s+)?(\bunfreeze\b|\bresume\s+trading\b)/.test(lower)) {
     return { kind: "FREEZE", freeze: false };
   }
-  if (/\bfreeze\b|\bemergency\s+stop\b|\bkill\s*switch\b|\block\s+wallet\b/.test(lower)) {
+  if (/^(please\s+)?(\bfreeze\b|\bemergency\s+stop\b|\bkill\s*switch\b|\block\s+wallet\b)/.test(lower)) {
     return { kind: "FREEZE", freeze: true };
   }
 
-  // Guardrail limit updates
-  if (/\b(limit|cap)\b/.test(lower)) {
+  // Guardrail limit updates (explicit imperative command)
+  if (/^(please\s+)?(set|update|change|raise|lower)\b.*\b(limit|cap)\b/.test(lower)) {
     const amt = extractAmountUsd(text, ctx);
     if (amt && amt > 0) {
       const scope: "daily" | "weekly" | "per_tx" = lower.includes("week")
@@ -122,8 +138,6 @@ export function parseFastPathIntent(rawPrompt: string, ctx?: CurrencyContext): C
       return { kind: "SET_LIMIT", scope, limitUsd: amt };
     }
   }
-
-  const stock = extractStockFromText(text);
 
   // DCA schedule (supports minutes, hours, daily, weekly — e.g. "DCA ₦25,000 into NVDAx every 20 mins")
   if (/\bdca\b|\bevery\s+\d*\s*(min|minute|hr|hour|day|week)|\bdaily\b|\bweekly\b|\bhourly\b/.test(lower) && stock) {
@@ -168,14 +182,13 @@ export function parseFastPathIntent(rawPrompt: string, ctx?: CurrencyContext): C
     return { kind: "TAKE_PROFIT_RULE", stock, targetPct: Number(tpMatch[1]) };
   }
 
-  // Market buy or sell
-  if (/\b(buy|purchase|long|invest)\b/.test(lower) && stock) {
-    const amt = extractAmountUsd(text, ctx) ?? 20;
-    return { kind: "TRADE", side: "buy", stock, amountUsd: amt };
+  // Market buy or sell (only fast-path explicit imperative commands with an amount; otherwise let Gemini reason!)
+  const explicitAmt = extractAmountUsd(text, ctx);
+  if (/^(please\s+)?(buy|purchase|long|invest)\b/.test(lower) && stock && explicitAmt && explicitAmt > 0) {
+    return { kind: "TRADE", side: "buy", stock, amountUsd: explicitAmt };
   }
-  if (/\b(sell|close|exit)\b/.test(lower) && stock) {
-    const amt = extractAmountUsd(text, ctx) ?? 20;
-    return { kind: "TRADE", side: "sell", stock, amountUsd: amt };
+  if (/^(please\s+)?(sell|close|exit)\b/.test(lower) && stock && explicitAmt && explicitAmt > 0) {
+    return { kind: "TRADE", side: "sell", stock, amountUsd: explicitAmt };
   }
 
   // Analyze specific stock
