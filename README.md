@@ -5,7 +5,7 @@
 > Trade fractional U.S. stocks (`xStocks`) autonomously 24/7 on Solana **in your own local currency** — **without giving an AI agent custody of your main wallet keys**. Powered by **CoinGecko Multi-Currency OHLCV, Spot & On-Chain DEX Pools** as a deterministic safety oracle, **Gemini 2.5 Flash**, **Server-Enforced Hard Spend Caps**, **Scoped Ed25519 Agent Vaults**, **24/7 Server DCA Workers**, **Upstash Redis Cloud Persistence**, **Jupiter Swap v1**, **Authenticated MCP (`capdesk_*`)**, and **`x402` Solana Micropayments**.
 
 - **GitHub Repository:** [https://github.com/Expat-Q/capdesk](https://github.com/Expat-Q/capdesk)
-- **Demo Video:** `CapDesk-Demo.mp4` *(76s 1080p walkthrough — attach YouTube / X link upon submission)*
+- **Demo Video (X):** [https://x.com/Zanny_Q/status/2132117113825300552](https://x.com/Zanny_Q/status/2132117113825300552?a=9qejPyPaQbDqsl1-nCY&s=20)
 
 ---
 
