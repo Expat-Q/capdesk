@@ -20,7 +20,7 @@ export async function GET(req: NextRequest) {
   }
 
   const paymentHeader = req.headers.get("x-payment") ?? req.headers.get("X-PAYMENT");
-  const apiKey = req.headers.get("x-veil-api-key") ?? "";
+  const apiKey = req.headers.get("x-capdesk-api-key") ?? "";
   const ownerAccount = apiKey ? findAccountByMcpKey(apiKey) : undefined;
 
   const defaultAccount = getOrCreateAccount("paper-demo");
@@ -81,7 +81,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         protocol: "x402-solana",
-        settledBy: ownerAccount ? "veil-owner-key" : "x402-payment-header",
+        settledBy: ownerAccount ? "capdesk-owner-key" : "x402-payment-header",
         symbol: stock.symbol,
         company: stock.company,
         solanaMint: stock.mint,

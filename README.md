@@ -56,7 +56,7 @@ CapDesk Server-Side Safety Engine — evaluateTradeGuardrails()
 4. **24/7 Autonomous Server Worker (`src/instrumentation.ts` + `/api/cron/evaluate-rules`):**
    - Minute-level DCA intervals (`5m`, `20m`, `1h`, `Daily`, `Weekly`), Dip-Buy triggers, and Take-Profit rules persist server-side and auto-evaluate every 60 seconds even when all browser tabs are closed.
 5. **External AI Agent Standards (`/api/mcp`, `/api/x402/signal`, `/.well-known/agent.json`):**
-   - **Authenticated MCP JSON-RPC 2.0 (`/api/mcp`)** + **OpenAPI 3.0 (`/api/openapi.json`)** for Claude Desktop & Cursor (`veil_list_stocks`, `veil_analyze_stock`, `veil_get_portfolio`, `veil_execute_trade`, `veil_create_rule`, `veil_quote_trade`) — all constrained by your vault's hard caps.
+   - **Authenticated MCP JSON-RPC 2.0 (`/api/mcp`)** + **OpenAPI 3.0 (`/api/openapi.json`)** for Claude Desktop & Cursor (`capdesk_list_stocks`, `capdesk_analyze_stock`, `capdesk_get_portfolio`, `capdesk_execute_trade`, `capdesk_create_rule`, `capdesk_quote_trade`) — all constrained by your vault's hard caps.
    - **`x402` Solana Micropayments (`/api/x402/signal`):** Spec-compliant `HTTP 402 Payment Required` endpoint selling live CoinGecko + Multi-DEX stock signals for `$0.01 USDC` on Solana.
    - **Solana Agent Registry / A2A Card (`/.well-known/agent.json`):** Machine-readable discovery card linking CapDesk's MCP, x402, and Guardrail policies.
 
@@ -149,7 +149,7 @@ Open **[http://localhost:3000/terminal](http://localhost:3000/terminal)** and **
    - Type `"Buy $200 TSLAx now"` → instantly hard-blocked (`BLOCKED_CAP_EXCEEDED`).
 3. **24/7 Autonomous DCA (`Trade & Rules`):** Click **START 24/7 DCA ($20 NVDAX)** with a `20m` interval — persists server-side and continues running when the tab is closed.
 4. **Scoped Agent Vault (`Agent Vault`):** View the dedicated Ed25519 sub-wallet (`DEPOSIT USDC/SOL`, `PAY QR`, `SWEEP`, gated `EXPORT`).
-5. **MCP & `x402` (`/guardrails`):** Run `Test veil_execute_trade($10 SPYx)`, `Test HTTP 402 Challenge`, click `Unlock Live Signal (Owner Key)` (`HTTP 200`), and inspect `/.well-known/agent.json`.
+5. **MCP & `x402` (`/guardrails`):** Run `Test capdesk_execute_trade($10 SPYx)`, `Test HTTP 402 Challenge`, click `Unlock Live Signal (Owner Key)` (`HTTP 200`), and inspect `/.well-known/agent.json`.
 
 ---
 

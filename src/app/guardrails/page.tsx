@@ -25,7 +25,7 @@ export default function GuardrailsPage() {
     setX402Loading(true);
     try {
       const headers: Record<string, string> = {};
-      if (withOwnerKey && mcpApiKey) headers["x-veil-api-key"] = mcpApiKey;
+      if (withOwnerKey && mcpApiKey) headers["x-capdesk-api-key"] = mcpApiKey;
       const res = await fetch("/api/x402/signal?symbol=NVDAx", { headers });
       setX402Status(res.status);
       const json = await res.json();
@@ -64,7 +64,7 @@ export default function GuardrailsPage() {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-veil-api-key": mcpApiKey,
+          "x-capdesk-api-key": mcpApiKey,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -240,7 +240,7 @@ export default function GuardrailsPage() {
             {/* Personal MCP API Key */}
             <div className="rounded-control border border-borderSubtle bg-obsidian p-3 space-y-1">
               <div className="flex items-center justify-between font-mono text-[10px] uppercase text-inkMuted">
-                <span>Your `x-veil-api-key` (Scoped to your Vault &amp; Caps)</span>
+                <span>Your `x-capdesk-api-key` (Scoped to your Vault &amp; Caps)</span>
                 <button
                   type="button"
                   onClick={copyKey}
@@ -259,20 +259,20 @@ export default function GuardrailsPage() {
               <button
                 type="button"
                 disabled={mcpLoading}
-                onClick={() => testMcpTool("veil_get_portfolio", {})}
+                onClick={() => testMcpTool("capdesk_get_portfolio", {})}
                 className="inline-flex items-center gap-1.5 rounded-control border border-borderSubtle bg-obsidian px-3 py-1.5 font-mono text-[11px] text-emeraldAccent hover:border-emeraldAccent"
               >
-                <Play className="h-3 w-3" /> Test `veil_get_portfolio`
+                <Play className="h-3 w-3" /> Test `capdesk_get_portfolio`
               </button>
               <button
                 type="button"
                 disabled={mcpLoading}
                 onClick={() =>
-                  testMcpTool("veil_execute_trade", { symbol: "SPYx", side: "buy", amountUsd: 10 })
+                  testMcpTool("capdesk_execute_trade", { symbol: "SPYx", side: "buy", amountUsd: 10 })
                 }
                 className="inline-flex items-center gap-1.5 rounded-control border border-borderSubtle bg-obsidian px-3 py-1.5 font-mono text-[11px] text-skyAccent hover:border-skyAccent"
               >
-                <Play className="h-3 w-3" /> Test `veil_execute_trade($10 SPYx)`
+                <Play className="h-3 w-3" /> Test `capdesk_execute_trade($10 SPYx)`
               </button>
             </div>
 
@@ -283,14 +283,14 @@ export default function GuardrailsPage() {
                   JSON.stringify(
                     {
                       endpoint: "/api/mcp",
-                      headers: { "x-veil-api-key": mcpApiKey || "vsol_..." },
+                      headers: { "x-capdesk-api-key": mcpApiKey || "vsol_..." },
                       autonomousTools: [
-                        "veil_list_stocks",
-                        "veil_analyze_stock",
-                        "veil_get_portfolio",
-                        "veil_execute_trade",
-                        "veil_create_rule",
-                        "veil_quote_trade",
+                        "capdesk_list_stocks",
+                        "capdesk_analyze_stock",
+                        "capdesk_get_portfolio",
+                        "capdesk_execute_trade",
+                        "capdesk_create_rule",
+                        "capdesk_quote_trade",
                       ],
                     },
                     null,

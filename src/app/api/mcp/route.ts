@@ -16,13 +16,13 @@ import { ensureBackgroundWorkerStarted } from "@/lib/background-worker";
 
 const MCP_TOOLS = [
   {
-    name: "veil_list_stocks",
+    name: "capdesk_list_stocks",
     description:
       "List all 8 verified Solana tokenized U.S. stocks (xStocks) with live CoinGecko USD prices, 24h change, and SPL mint addresses.",
     inputSchema: { type: "object", properties: {} },
   },
   {
-    name: "veil_analyze_stock",
+    name: "capdesk_analyze_stock",
     description:
       "Analyze a Solana tokenized U.S. stock using CoinGecko OHLCV candles, computing live RSI-14, SMA-20, trend, and 24h volatility risk.",
     inputSchema: {
@@ -35,13 +35,13 @@ const MCP_TOOLS = [
     },
   },
   {
-    name: "veil_get_portfolio",
+    name: "capdesk_get_portfolio",
     description:
       "Read the authenticated user's CapDesk cash balance, stock holdings, active 24/7 DCA rules, guardrail spend caps, and Scoped Agent Vault address.",
     inputSchema: { type: "object", properties: {} },
   },
   {
-    name: "veil_execute_trade",
+    name: "capdesk_execute_trade",
     description:
       "Autonomously execute a guarded buy or sell of a Solana xStock (runs in Paper Sandbox OR signs via the user's Scoped Solana Agent Vault in Live mode — zero browser popup!). Enforces daily/weekly/per-tx/volatility guardrails.",
     inputSchema: {
@@ -55,7 +55,7 @@ const MCP_TOOLS = [
     },
   },
   {
-    name: "veil_create_rule",
+    name: "capdesk_create_rule",
     description:
       "Create a 24/7 server-monitored DCA (supports minute intervals like 20m, hourly, daily, weekly) or Dip-Buy rule.",
     inputSchema: {
@@ -71,7 +71,7 @@ const MCP_TOOLS = [
     },
   },
   {
-    name: "veil_quote_trade",
+    name: "capdesk_quote_trade",
     description:
       "Fetch a live Solana Jupiter Swap quote for buying a tokenized U.S. stock with USDC and evaluate CapDesk HitL guardrails.",
     inputSchema: {
@@ -91,7 +91,7 @@ export async function GET() {
     name: "veil-solana-mcp",
     version: "2.0.0",
     protocol: "MCP JSON-RPC 2.0",
-    authHeader: "x-veil-api-key (copy from /guardrails; defaults to paper-demo sandbox if omitted)",
+    authHeader: "x-capdesk-api-key (copy from /guardrails; defaults to paper-demo sandbox if omitted)",
     tools: MCP_TOOLS,
   });
 }
@@ -99,7 +99,7 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   ensureBackgroundWorkerStarted();
   try {
-    const apiKey = req.headers.get("x-veil-api-key") ?? "";
+    const apiKey = req.headers.get("x-capdesk-api-key") ?? "";
     const acc = (apiKey ? findAccountByMcpKey(apiKey) : undefined) ?? getOrCreateAccount("paper-demo");
 
     const rpc = (await req.json()) as {
@@ -131,7 +131,7 @@ export async function POST(req: NextRequest) {
       const toolName = rpc.params?.name ?? "";
       const args = rpc.params?.arguments ?? {};
 
-      if (toolName === "veil_list_stocks") {
+      if (toolName === "capdesk_list_stocks") {
         const tickers = await fetchAllStockTickers();
         return NextResponse.json({
           jsonrpc: "2.0",
@@ -140,7 +140,7 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      if (toolName === "veil_analyze_stock") {
+      if (toolName === "capdesk_analyze_stock") {
         const stock = findStock(String(args.symbol ?? "NVDAx")) ?? SOLANA_STOCKS[0];
         const daysNum = Number(args.days ?? 30);
         const days: 1 | 7 | 30 | 90 =
@@ -175,7 +175,7 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      if (toolName === "veil_get_portfolio") {
+      if (toolName === "capdesk_get_portfolio") {
         return NextResponse.json({
           jsonrpc: "2.0",
           id,
@@ -185,7 +185,7 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      if (toolName === "veil_execute_trade") {
+      if (toolName === "capdesk_execute_trade") {
         const stock = findStock(String(args.symbol ?? "SPYx")) ?? SOLANA_STOCKS[1];
         const side = args.side === "sell" ? "sell" : "buy";
         const amountUsd = Math.max(1, Number(args.amountUsd ?? 10));
@@ -297,7 +297,7 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      if (toolName === "veil_create_rule") {
+      if (toolName === "capdesk_create_rule") {
         const stock = findStock(String(args.symbol ?? "SPYx")) ?? SOLANA_STOCKS[1];
         const kind = args.kind === "dip_buy" ? "dip_buy" : "dca";
         const amountUsd = Math.max(1, Number(args.amountUsd ?? 20));
@@ -342,7 +342,7 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      if (toolName === "veil_quote_trade") {
+      if (toolName === "capdesk_quote_trade") {
         const stock = findStock(String(args.symbol ?? "SPYx")) ?? SOLANA_STOCKS[1];
         const amountUsd = Math.max(1, Number(args.amountUsd ?? 10));
         const snap = await fetchStockMarketSnapshot(stock, 30);
