@@ -52,6 +52,9 @@ export function CopilotPanel({ onSelectStock }: { onSelectStock?: (symbol: strin
   const { publicKey, connected, sendTransaction } = useWallet();
   const {
     accountId,
+    displayCurrency,
+    currencySymbol,
+    fxRate,
     executionMode,
     paperCashUsd,
     holdings,
@@ -226,7 +229,15 @@ export function CopilotPanel({ onSelectStock }: { onSelectStock?: (symbol: strin
       const res = await fetch("/api/copilot", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId, prompt: clean, policy, spend, portfolioSummary }),
+        body: JSON.stringify({
+          accountId,
+          prompt: clean,
+          currencyCode: displayCurrency,
+          fxRate,
+          policy,
+          spend,
+          portfolioSummary,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || "Copilot request failed.");
@@ -506,9 +517,14 @@ export function CopilotPanel({ onSelectStock }: { onSelectStock?: (symbol: strin
         )}
       </div>
 
-      {/* Quick Prompts */}
+      {/* Quick Prompts (localized to selected displayCurrency) */}
       <div className="flex flex-wrap gap-1.5 border-t border-borderSubtle px-3 py-2">
-        {QUICK_PROMPTS.map((q) => (
+        {[
+          "Compare NVDAx vs SPYx right now",
+          `Buy ${currencySymbol}${Math.round(20 * fxRate).toLocaleString("en-US")} SPYx now`,
+          `Buy ${currencySymbol}${Math.round(100 * fxRate).toLocaleString("en-US")} TSLAx now`,
+          `DCA ${currencySymbol}${Math.round(20 * fxRate).toLocaleString("en-US")} into NVDAx every 20 mins`,
+        ].map((q) => (
           <button
             key={q}
             type="button"

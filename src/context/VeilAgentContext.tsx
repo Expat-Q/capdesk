@@ -3,6 +3,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
 import { DEFAULT_GUARDRAIL_POLICY, type GuardrailPolicy } from "@/lib/guardrails";
+import { resolveChartCurrency } from "@/lib/coingecko";
 import type {
   ActivityLogEntry,
   PublicAccountState,
@@ -16,6 +17,11 @@ import type { VaultBalances } from "@/lib/agent-vault";
 interface VeilAgentContextValue {
   accountId: string;
   loadingAccount: boolean;
+  displayCurrency: string;
+  currencySymbol: string;
+  fxRate: number;
+  setDisplayCurrency: (code: string) => void;
+  formatMoney: (usdAmount: number) => string;
   executionMode: "paper" | "live";
   paperCashUsd: number;
   holdings: Record<string, StoredHolding>;
@@ -81,6 +87,40 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
   const [loadingAccount, setLoadingAccount] = useState<boolean>(true);
   const [vaultBalances, setVaultBalances] = useState<VaultBalances | null>(null);
   const [evaluatingRules, setEvaluatingRules] = useState<boolean>(false);
+  const [displayCurrency, setDisplayCurrencyState] = useState<string>("USD");
+  const [fxRate, setFxRate] = useState<number>(1);
+
+  const curMeta = resolveChartCurrency(displayCurrency);
+
+  const setDisplayCurrency = useCallback((code: string) => {
+    const next = resolveChartCurrency(code);
+    setDisplayCurrencyState(next.code);
+    if (next.code === "USD") {
+      setFxRate(1);
+      return;
+    }
+    fetch(`/api/stocks?symbol=NVDAx&days=1&currency=${encodeURIComponent(next.code)}`)
+      .then((r) => r.json())
+      .then((j) => {
+        const rate = Number(j?.snapshot?.fxRate ?? 0);
+        if (rate > 0) setFxRate(rate);
+      })
+      .catch(() => {});
+  }, []);
+
+  const formatMoney = useCallback(
+    (usdAmount: number) => {
+      const converted = usdAmount * fxRate;
+      const abs = Math.abs(converted);
+      const sign = converted < 0 ? "-" : "";
+      const formatted =
+        abs >= 1000 && curMeta.code !== "USD"
+          ? Math.round(abs).toLocaleString("en-US")
+          : abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      return `${sign}${curMeta.symbol}${formatted}`;
+    },
+    [fxRate, curMeta]
+  );
 
   const refreshAccount = useCallback(async () => {
     try {
@@ -275,6 +315,11 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
       value={{
         accountId,
         loadingAccount,
+        displayCurrency: curMeta.code,
+        currencySymbol: curMeta.symbol,
+        fxRate,
+        setDisplayCurrency,
+        formatMoney,
         executionMode: account?.executionMode ?? "paper",
         paperCashUsd: account?.paperCashUsd ?? 10000,
         holdings: account?.holdings ?? {},

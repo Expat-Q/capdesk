@@ -19,12 +19,20 @@ const DCA_INTERVALS = [
 ];
 
 export function ManualTradePanel({ selectedSymbol, livePriceUsd }: ManualTradePanelProps) {
-  const { executePaperOrder, addRule, policy } = useVeilAgent();
+  const {
+    executePaperOrder,
+    addRule,
+    policy,
+    displayCurrency,
+    currencySymbol,
+    fxRate,
+    formatMoney,
+  } = useVeilAgent();
   const stock = findStock(selectedSymbol) ?? SOLANA_STOCKS[0];
 
   const [mode, setMode] = useState<"instant" | "dca" | "dip">("dca");
   const [side, setSide] = useState<"buy" | "sell">("buy");
-  const [amountUsd, setAmountUsd] = useState<string>("20");
+  const [amountInput, setAmountInput] = useState<string>("20");
   const [intervalMinutes, setIntervalMinutes] = useState<number>(20);
   const [executeFirstNow, setExecuteFirstNow] = useState<boolean>(true);
   const [dipPrice, setDipPrice] = useState<string>(
@@ -33,9 +41,16 @@ export function ManualTradePanel({ selectedSymbol, livePriceUsd }: ManualTradePa
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const numericLocal = Math.max(0, Number(amountInput) || 0);
+  const computedUsd = displayCurrency === "USD" ? numericLocal : Number((numericLocal / Math.max(0.0001, fxRate)).toFixed(2));
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const amt = Math.max(1, Number(amountUsd) || 0);
+    const amt = Math.max(1, computedUsd);
+    const localTag =
+      displayCurrency === "USD"
+        ? `$${amt.toFixed(2)}`
+        : `${currencySymbol}${numericLocal.toLocaleString("en-US")} (~$${amt.toFixed(2)})`;
     setBusy(true);
     setStatusMsg(null);
     try {
@@ -68,13 +83,13 @@ export function ManualTradePanel({ selectedSymbol, livePriceUsd }: ManualTradePa
           amountUsd: amt,
           intervalMinutes,
           cadenceLabel: label,
-          summary: `DCA $${amt} into ${stock.symbol} (${label})`,
+          summary: `DCA ${localTag} into ${stock.symbol} (${label})`,
           executeImmediately: executeFirstNow,
         });
         setStatusMsg(
           executeFirstNow
-            ? `24/7 DCA rule saved (${label}) & first buy evaluated immediately!`
-            : `24/7 DCA rule saved (${label}) — server worker will run it even if you close this tab.`
+            ? `24/7 DCA rule saved (${localTag} ${label}) & first buy evaluated immediately!`
+            : `24/7 DCA rule saved (${localTag} ${label}) — server worker will run it even if you close this tab.`
         );
       } else {
         const target = Math.max(0.01, Number(dipPrice) || livePriceUsd * 0.97);
@@ -84,7 +99,7 @@ export function ManualTradePanel({ selectedSymbol, livePriceUsd }: ManualTradePa
           stockId: stock.id,
           amountUsd: amt,
           triggerPriceUsd: target,
-          summary: `Buy $${amt} ${stock.symbol} below $${target.toFixed(2)}`,
+          summary: `Buy ${localTag} ${stock.symbol} below $${target.toFixed(2)}`,
         });
         setStatusMsg(`Dip-Buy rule saved — server worker monitors CoinGecko spot 24/7.`);
       }
@@ -129,7 +144,7 @@ export function ManualTradePanel({ selectedSymbol, livePriceUsd }: ManualTradePa
       <div className="rounded-control border border-borderSubtle bg-obsidian px-3 py-2 flex items-center justify-between font-mono text-[12px]">
         <span className="text-inkMuted">Selected Stock</span>
         <span className="font-bold text-ink">
-          {stock.symbol} · ${livePriceUsd > 0 ? livePriceUsd.toFixed(2) : "—"}
+          {stock.symbol} · {livePriceUsd > 0 ? formatMoney(livePriceUsd) : "—"}
         </span>
       </div>
 
@@ -155,13 +170,22 @@ export function ManualTradePanel({ selectedSymbol, livePriceUsd }: ManualTradePa
       )}
 
       <div className="space-y-1.5">
-        <label className="block text-[12px] text-inkMuted">Order Amount (USD)</label>
+        <div className="flex items-center justify-between text-[12px] text-inkMuted">
+          <label>
+            Order Amount ({displayCurrency} {currencySymbol})
+          </label>
+          {displayCurrency !== "USD" && (
+            <span className="font-mono text-[11px] text-emeraldAccent">
+              ≈ ${computedUsd.toFixed(2)} USDC
+            </span>
+          )}
+        </div>
         <input
           type="number"
           min={1}
           step="any"
-          value={amountUsd}
-          onChange={(e) => setAmountUsd(e.target.value)}
+          value={amountInput}
+          onChange={(e) => setAmountInput(e.target.value)}
           className="h-10 w-full rounded-control border border-borderSubtle bg-obsidian px-3 font-mono text-[14px] text-ink focus:border-emeraldAccent focus:outline-none"
         />
       </div>
@@ -224,9 +248,9 @@ export function ManualTradePanel({ selectedSymbol, livePriceUsd }: ManualTradePa
         {busy
           ? "Saving..."
           : mode === "instant"
-          ? `Execute ${side.toUpperCase()} $${amountUsd} ${stock.symbol}`
+          ? `Execute ${side.toUpperCase()} ${currencySymbol}${amountInput} ${stock.symbol}`
           : mode === "dca"
-          ? `Start 24/7 DCA ($${amountUsd} ${stock.symbol})`
+          ? `Start 24/7 DCA (${currencySymbol}${amountInput} ${stock.symbol})`
           : `Create 24/7 Dip-Buy Rule`}
       </button>
 

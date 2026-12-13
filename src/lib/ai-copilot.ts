@@ -59,15 +59,46 @@ function extractStockFromText(text: string): StockMeta | undefined {
   return undefined;
 }
 
-function extractDollarAmount(text: string): number | null {
-  const dollarMatch = text.match(/\$\s*(\d+(?:\.\d+)?)/);
-  if (dollarMatch) return Number(dollarMatch[1]);
-  const numMatch = text.match(/\b(\d+(?:\.\d+)?)\s*(?:usd|usdc|dollars?)?\b/i);
-  if (numMatch) return Number(numMatch[1]);
+export interface CurrencyContext {
+  currencyCode?: string;
+  fxRate?: number;
+}
+
+function extractAmountUsd(text: string, ctx?: CurrencyContext): number | null {
+  const clean = text.replace(/,/g, "");
+  const fx = ctx?.fxRate && ctx.fxRate > 0 ? ctx.fxRate : 1;
+  const isLocal = Boolean(ctx?.currencyCode && ctx.currencyCode.toUpperCase() !== "USD" && fx > 0);
+
+  // Explicit USD ($20 or 20 USD/USDC)
+  const dollarMatch = clean.match(/\$\s*(\d+(?:\.\d+)?)/);
+  if (dollarMatch && !/R\$\s*\d|ARS\$\s*\d|MX\$\s*\d/i.test(clean)) {
+    return Number(dollarMatch[1]);
+  }
+  const usdWordMatch = clean.match(/\b(\d+(?:\.\d+)?)\s*(?:usd|usdc|dollars?)\b/i);
+  if (usdWordMatch) return Number(usdWordMatch[1]);
+
+  // Explicit local currency symbols (₦, €, £, ₹, R$, ₺, ₱, ARS$, MX$) or codes
+  const localSymMatch = clean.match(/(?:₦|€|£|₹|₺|₱|R\$|ARS\$|MX\$)\s*(\d+(?:\.\d+)?)/i);
+  if (localSymMatch) {
+    const rawLocal = Number(localSymMatch[1]);
+    return Number((rawLocal / (isLocal ? fx : 1)).toFixed(2));
+  }
+  const localCodeMatch = clean.match(/\b(\d+(?:\.\d+)?)\s*(?:ngn|eur|gbp|inr|brl|ars|try|php|mxn)\b/i);
+  if (localCodeMatch) {
+    const rawLocal = Number(localCodeMatch[1]);
+    return Number((rawLocal / (isLocal ? fx : 1)).toFixed(2));
+  }
+
+  // Fallback numeric amount (interprets in active displayCurrency when non-USD)
+  const numMatch = clean.match(/\b(\d+(?:\.\d+)?)\b/);
+  if (numMatch) {
+    const raw = Number(numMatch[1]);
+    return isLocal ? Number((raw / fx).toFixed(2)) : raw;
+  }
   return null;
 }
 
-export function parseFastPathIntent(rawPrompt: string): CopilotIntent {
+export function parseFastPathIntent(rawPrompt: string, ctx?: CurrencyContext): CopilotIntent {
   const text = rawPrompt.trim();
   const lower = text.toLowerCase();
 
@@ -81,7 +112,7 @@ export function parseFastPathIntent(rawPrompt: string): CopilotIntent {
 
   // Guardrail limit updates
   if (/\b(limit|cap)\b/.test(lower)) {
-    const amt = extractDollarAmount(text);
+    const amt = extractAmountUsd(text, ctx);
     if (amt && amt > 0) {
       const scope: "daily" | "weekly" | "per_tx" = lower.includes("week")
         ? "weekly"
@@ -94,7 +125,7 @@ export function parseFastPathIntent(rawPrompt: string): CopilotIntent {
 
   const stock = extractStockFromText(text);
 
-  // DCA schedule (supports minutes, hours, daily, weekly — e.g. "DCA $15 into NVDAx every 20 mins")
+  // DCA schedule (supports minutes, hours, daily, weekly — e.g. "DCA ₦25,000 into NVDAx every 20 mins")
   if (/\bdca\b|\bevery\s+\d*\s*(min|minute|hr|hour|day|week)|\bdaily\b|\bweekly\b|\bhourly\b/.test(lower) && stock) {
     let intervalMinutes = 7 * 1440;
     let cadenceLabel = "weekly";
@@ -119,7 +150,7 @@ export function parseFastPathIntent(rawPrompt: string): CopilotIntent {
       cadenceLabel = "daily";
     }
 
-    const amt = extractDollarAmount(cleanedForAmount) ?? 25;
+    const amt = extractAmountUsd(cleanedForAmount, ctx) ?? 25;
     return { kind: "DCA_RULE", stock, amountUsd: amt, intervalMinutes, cadenceLabel };
   }
 
@@ -127,7 +158,7 @@ export function parseFastPathIntent(rawPrompt: string): CopilotIntent {
   const belowMatch = lower.match(/(?:below|under|drops?\s+to|at)\s*\$?\s*(\d+(?:\.\d+)?)/);
   if (belowMatch && stock && /\b(buy|dip|limit)\b/.test(lower)) {
     const triggerPriceUsd = Number(belowMatch[1]);
-    const amt = extractDollarAmount(text.replace(belowMatch[0], "")) ?? 50;
+    const amt = extractAmountUsd(text.replace(belowMatch[0], ""), ctx) ?? 50;
     return { kind: "DIP_BUY_RULE", stock, amountUsd: amt, triggerPriceUsd };
   }
 
@@ -139,11 +170,11 @@ export function parseFastPathIntent(rawPrompt: string): CopilotIntent {
 
   // Market buy or sell
   if (/\b(buy|purchase|long|invest)\b/.test(lower) && stock) {
-    const amt = extractDollarAmount(text) ?? 20;
+    const amt = extractAmountUsd(text, ctx) ?? 20;
     return { kind: "TRADE", side: "buy", stock, amountUsd: amt };
   }
   if (/\b(sell|close|exit)\b/.test(lower) && stock) {
-    const amt = extractDollarAmount(text) ?? 20;
+    const amt = extractAmountUsd(text, ctx) ?? 20;
     return { kind: "TRADE", side: "sell", stock, amountUsd: amt };
   }
 

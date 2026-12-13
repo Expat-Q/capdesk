@@ -19,6 +19,9 @@ function TerminalWorkspace() {
   const initialSymbol = searchParams.get("symbol") ?? "NVDAx";
 
   const {
+    displayCurrency,
+    setDisplayCurrency,
+    formatMoney,
     paperCashUsd,
     holdings,
     rules,
@@ -38,7 +41,7 @@ function TerminalWorkspace() {
 
   const [selectedSymbol, setSelectedSymbol] = useState<string>(initialSymbol);
   const [days, setDays] = useState<1 | 7 | 30 | 90>(30);
-  const [chartCurrency, setChartCurrency] = useState<string>("USD");
+  const chartCurrency = displayCurrency;
   const [tickers, setTickers] = useState<LiveStockTicker[]>([]);
   const [snapshot, setSnapshot] = useState<StockMarketSnapshot | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -111,10 +114,10 @@ function TerminalWorkspace() {
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2 font-mono text-[12px] tabular-nums">
             <div>
               <span className="text-[10px] uppercase tracking-wider text-inkMuted block">
-                Available Cash
+                Available Cash ({displayCurrency})
               </span>
               <span className="text-[16px] font-bold text-emeraldAccent">
-                ${paperCashUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {formatMoney(paperCashUsd)}
               </span>
             </div>
 
@@ -125,14 +128,14 @@ function TerminalWorkspace() {
                 Invested ({holdingEntries.length})
               </span>
               <span className="text-[16px] font-bold text-skyAccent">
-                ${totalHoldingsUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {formatMoney(totalHoldingsUsd)}
               </span>
               <span
                 className={`ml-1.5 text-[11px] ${
                   unrealizedPnlUsd >= 0 ? "text-emeraldAccent" : "text-dangerRed"
                 }`}
               >
-                ({unrealizedPnlUsd >= 0 ? "+" : "-"}${Math.abs(unrealizedPnlUsd).toFixed(2)})
+                ({unrealizedPnlUsd >= 0 ? "+" : ""}{formatMoney(unrealizedPnlUsd)})
               </span>
             </div>
 
@@ -143,7 +146,7 @@ function TerminalWorkspace() {
                 Total Equity
               </span>
               <span className="text-[16px] font-bold text-ink">
-                ${totalPaperEquity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {formatMoney(totalPaperEquity)}
               </span>
             </div>
 
@@ -153,7 +156,7 @@ function TerminalWorkspace() {
               <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-inkMuted">
                 <span>24h Cap</span>
                 <span className="text-ink">
-                  ${spend.dailySpentUsd.toFixed(0)}/${policy.dailyLimitUsd}
+                  {formatMoney(spend.dailySpentUsd)}/{formatMoney(policy.dailyLimitUsd)}
                 </span>
               </div>
               <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded bg-obsidian">
@@ -172,7 +175,7 @@ function TerminalWorkspace() {
               className="inline-flex h-9 items-center gap-1.5 rounded-control border border-borderSubtle bg-obsidian px-3 font-mono text-[11px] font-semibold uppercase text-ink hover:border-emeraldAccent hover:text-emeraldAccent transition-colors"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              Set Caps (${policy.perTxQuarantineMaxUsd}/tx)
+              Set Caps ({formatMoney(policy.perTxQuarantineMaxUsd)}/tx)
             </button>
             <button
               type="button"
@@ -230,7 +233,7 @@ function TerminalWorkspace() {
                   <select
                     aria-label="Chart Display Currency"
                     value={chartCurrency}
-                    onChange={(e) => setChartCurrency(e.target.value)}
+                    onChange={(e) => setDisplayCurrency(e.target.value)}
                     className="rounded-control border border-borderSubtle bg-obsidian px-2.5 py-1.5 font-mono text-[11px] font-semibold text-ink focus:border-emeraldAccent focus:outline-none"
                   >
                     {CHART_CURRENCIES.map((c) => (

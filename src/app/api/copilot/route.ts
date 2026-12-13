@@ -9,7 +9,7 @@ import {
 } from "@/lib/guardrails";
 import { runGeminiStockAgent } from "@/lib/llm-agent";
 import { type StockMeta } from "@/lib/stocks";
-import { getOrCreateAccount } from "@/lib/store";
+import { ensureCloudStoreHydrated, getOrCreateAccount } from "@/lib/store";
 
 async function buildTradeResponse(params: {
   engine: string;
@@ -85,9 +85,12 @@ async function buildTradeResponse(params: {
 
 export async function POST(req: NextRequest) {
   try {
+    await ensureCloudStoreHydrated();
     const body = (await req.json()) as {
       accountId?: string;
       prompt?: string;
+      currencyCode?: string;
+      fxRate?: number;
       policy?: GuardrailPolicy;
       spend?: GuardrailSpendState;
       portfolioSummary?: string;
@@ -102,7 +105,10 @@ export async function POST(req: NextRequest) {
     const serverAcc = getOrCreateAccount(body.accountId || "paper-demo");
     const policy = serverAcc.policy ?? DEFAULT_GUARDRAIL_POLICY;
     const spend = serverAcc.spend ?? { dailySpentUsd: 0, weeklySpentUsd: 0 };
-    const intent = parseFastPathIntent(prompt);
+    const intent = parseFastPathIntent(prompt, {
+      currencyCode: body.currencyCode,
+      fxRate: body.fxRate,
+    });
 
     // Tier 1 FastPath: Instant deterministic execution for explicit commands
     if (intent.kind === "FREEZE") {
