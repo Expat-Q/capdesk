@@ -6,13 +6,20 @@ import {
   provisionScopedAgentVault,
   sweepVaultSolToOwner,
 } from "@/lib/agent-vault";
-import { appendLog, getOrCreateAccount, saveAccount, toPublicAccount } from "@/lib/store";
+import {
+  appendLog,
+  ensureCloudStoreHydrated,
+  getOrCreateAccount,
+  saveAccount,
+  toPublicAccount,
+} from "@/lib/store";
 import { evaluateTradeGuardrails } from "@/lib/guardrails";
 import { fetchStockMarketSnapshot } from "@/lib/coingecko";
 import { findStock, USDC_MINT } from "@/lib/stocks";
 
 export async function GET(req: NextRequest) {
   try {
+    await ensureCloudStoreHydrated();
     const accountId = req.nextUrl.searchParams.get("accountId") || "paper-demo";
     const acc = getOrCreateAccount(accountId);
     if (!acc.agentVault) {

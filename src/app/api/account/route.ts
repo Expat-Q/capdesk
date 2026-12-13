@@ -3,6 +3,7 @@ import {
   appendLog,
   applyPaperOrderOnAccount,
   createDefaultAccount,
+  ensureCloudStoreHydrated,
   getOrCreateAccount,
   saveAccount,
   toPublicAccount,
@@ -16,6 +17,7 @@ import {
 } from "@/lib/guardrails";
 
 export async function GET(req: NextRequest) {
+  await ensureCloudStoreHydrated();
   ensureBackgroundWorkerStarted();
   const accountId = req.nextUrl.searchParams.get("accountId") || "paper-demo";
   const acc = getOrCreateAccount(accountId);
@@ -23,6 +25,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  await ensureCloudStoreHydrated();
   ensureBackgroundWorkerStarted();
   try {
     const body = (await req.json()) as {

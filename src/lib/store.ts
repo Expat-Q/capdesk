@@ -99,11 +99,78 @@ export interface PublicAccountState extends Omit<AccountState, "agentVault"> {
 
 const DATA_DIR = path.join(process.cwd(), ".veilsol-data");
 const DATA_FILE = path.join(DATA_DIR, "accounts.json");
+const REDIS_KEY = "capdesk:accounts:v1";
+
+function getRedisConfig(): { url: string; token: string } | null {
+  const url = (
+    process.env.KV_REST_API_URL?.trim() ||
+    process.env.UPSTASH_REDIS_REST_URL?.trim() ||
+    ""
+  ).replace(/\/$/, "");
+  const token =
+    process.env.KV_REST_API_TOKEN?.trim() ||
+    process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
+    "";
+  return url && token ? { url, token } : null;
+}
 
 const globalStore = globalThis as unknown as {
   __capdeskAccounts?: Map<string, AccountState>;
   __capdeskLoaded?: boolean;
+  __capdeskCloudHydrated?: boolean;
+  __capdeskPendingFlush?: Promise<void>;
 };
+
+export async function ensureCloudStoreHydrated(): Promise<void> {
+  if (globalStore.__capdeskCloudHydrated) return;
+  const redis = getRedisConfig();
+  if (!redis) {
+    globalStore.__capdeskCloudHydrated = true;
+    return;
+  }
+  try {
+    const res = await fetch(`${redis.url}/get/${encodeURIComponent(REDIS_KEY)}`, {
+      headers: { Authorization: `Bearer ${redis.token}` },
+      cache: "no-store",
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { result?: string | null };
+      if (json.result) {
+        const parsed = JSON.parse(json.result) as Record<string, AccountState>;
+        const map = getMap();
+        for (const [k, v] of Object.entries(parsed)) {
+          map.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: continue with local/in-memory store
+  } finally {
+    globalStore.__capdeskCloudHydrated = true;
+  }
+}
+
+export async function flushCloudStore(): Promise<void> {
+  const redis = getRedisConfig();
+  if (!redis) return;
+  try {
+    const obj: Record<string, AccountState> = {};
+    for (const [k, v] of getMap().entries()) {
+      obj[k] = v;
+    }
+    await fetch(`${redis.url}/set/${encodeURIComponent(REDIS_KEY)}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${redis.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(JSON.stringify(obj)),
+      cache: "no-store",
+    });
+  } catch {
+    // Non-fatal
+  }
+}
 
 function getMap(): Map<string, AccountState> {
   if (!globalStore.__capdeskAccounts) {
@@ -127,17 +194,20 @@ function getMap(): Map<string, AccountState> {
 }
 
 export function persistStore() {
+  const obj: Record<string, AccountState> = {};
+  for (const [k, v] of getMap().entries()) {
+    obj[k] = v;
+  }
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    const obj: Record<string, AccountState> = {};
-    for (const [k, v] of getMap().entries()) {
-      obj[k] = v;
-    }
     fs.writeFileSync(DATA_FILE, JSON.stringify(obj, null, 2), "utf8");
   } catch {
-    // On read-only serverless fs, in-memory store still operates cleanly
+    // On read-only serverless fs, cloud Redis + in-memory store handle persistence
+  }
+  if (getRedisConfig()) {
+    globalStore.__capdeskPendingFlush = flushCloudStore();
   }
 }
 
