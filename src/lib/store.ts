@@ -122,6 +122,8 @@ export interface ExecutionRecord {
   filledShares?: number;
   feeUsd?: number;
   effectivePriceUsd?: number;
+  accountingPending?: boolean;
+  ruleAdvanced?: boolean;
   routeLabel?: string;
   approvalId?: string;
   ruleId?: string;
@@ -206,7 +208,10 @@ export interface AuthoritativeStorageAdapter {
   hset(hashKey: string, field: string, value: string): Promise<void>;
   hgetall(hashKey: string): Promise<Record<string, string>>;
   setLockNxEx(key: string, token: string, ttlSeconds: number): Promise<boolean>;
-  delKey(key: string): Promise<void>;
+  /** Atomic owner-checked release (only deletes if lock value === token) */
+  releaseLockIfOwner(key: string, token: string): Promise<boolean>;
+  /** Fencing check: verifies caller still holds the active lock before writing */
+  verifyLockOwner(key: string, token: string): Promise<boolean>;
 }
 
 const DATA_DIR = path.join(process.cwd(), ".veilsol-data");
@@ -293,8 +298,15 @@ const upstashStorageAdapter: AuthoritativeStorageAdapter = {
     const res = await rawRedisCommand<string>(["SET", key, token, "NX", "EX", ttlSeconds]);
     return res === "OK";
   },
-  async delKey(key) {
-    await rawRedisCommand(["DEL", key]);
+  async releaseLockIfOwner(key, token) {
+    const script =
+      "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+    const res = await rawRedisCommand<number>(["EVAL", script, 1, key, token]);
+    return Number(res) === 1;
+  },
+  async verifyLockOwner(key, token) {
+    const cur = await rawRedisCommand<string>(["GET", key]);
+    return cur === token;
   },
 };
 
@@ -357,14 +369,50 @@ export async function acquireAccountLock(
   return token;
 }
 
-export async function releaseAccountLock(accountId: string, token: string): Promise<void> {
+export async function releaseAccountLock(accountId: string, token: string): Promise<boolean> {
   const storage = getActiveStorageAdapter();
   if (storage) {
-    await storage.delKey(`capdesk:lock:${accountId}`).catch(() => {});
-    return;
+    return storage.releaseLockIfOwner(`capdesk:lock:${accountId}`, token).catch(() => false);
   }
   const locks = getLocalLocks();
-  if (locks.get(accountId) === token) locks.delete(accountId);
+  if (locks.get(accountId) === token) {
+    locks.delete(accountId);
+    return true;
+  }
+  return false;
+}
+
+export async function verifyAccountLockOwner(accountId: string, token: string): Promise<boolean> {
+  const storage = getActiveStorageAdapter();
+  if (storage) {
+    return storage.verifyLockOwner(`capdesk:lock:${accountId}`, token);
+  }
+  return getLocalLocks().get(accountId) === token;
+}
+
+/**
+ * Retains ALL unresolved executions (submitted / outcome_unknown / unsettled reservation / pending accounting)
+ * even as resolved execution history grows beyond 100 entries.
+ */
+export function pruneExecutionsPreservingUnresolved(
+  executions: ExecutionRecord[],
+  maxResolved = 100
+): ExecutionRecord[] {
+  const unresolved: ExecutionRecord[] = [];
+  const resolved: ExecutionRecord[] = [];
+  for (const ex of executions) {
+    if (
+      ex.status === "submitted" ||
+      ex.status === "outcome_unknown" ||
+      !ex.reservationSettled ||
+      ex.accountingPending
+    ) {
+      unresolved.push(ex);
+    } else {
+      resolved.push(ex);
+    }
+  }
+  return [...unresolved, ...resolved.slice(0, maxResolved)];
 }
 
 /**

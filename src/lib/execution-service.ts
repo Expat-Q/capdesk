@@ -3,7 +3,7 @@ import { Connection, Keypair, VersionedTransaction } from "@solana/web3.js";
 import { decryptSecretKey, encodeBase58 } from "./agent-vault";
 import { fetchStockMarketSnapshot, type StockMarketSnapshot } from "./coingecko";
 import { evaluateTradeGuardrails, type GuardrailEvaluation } from "./guardrails";
-import { buildJupiterSwapTx, fetchJupiterQuote, type JupiterQuote } from "./jupiter";
+import { buildJupiterSwapTxWithMeta, fetchJupiterQuote, type JupiterQuote } from "./jupiter";
 import { findStock, USDC_MINT, type StockMeta } from "./stocks";
 import {
   acquireAccountLock,
@@ -12,9 +12,11 @@ import {
   computeRollingSpend,
   isMcpLiveTradingEnabled,
   loadAccountFromCloud,
+  pruneExecutionsPreservingUnresolved,
   recordSpendEntry,
   releaseAccountLock,
   saveAccountToCloud,
+  verifyAccountLockOwner,
   type AccountState,
   type ExecutionRecord,
   type ExecutionStatus,
@@ -40,11 +42,13 @@ export interface PreparedLiveTx {
 export type ReconcileStatusResult =
   | {
       status: "confirmed";
-      filledShares: number;
-      feeUsd: number;
-      effectivePriceUsd: number;
+      filledShares?: number;
+      feeUsd?: number;
+      effectivePriceUsd?: number;
+      accountingPending?: boolean;
     }
   | { status: "failed"; error: string }
+  | { status: "expired"; currentBlockHeight: number }
   | { status: "pending" };
 
 export interface ExecutionProviders {
@@ -62,6 +66,8 @@ export interface ExecutionProviders {
   broadcastSignedTx: (serializedTxBase64: string) => Promise<string>;
   checkTxStatus: (params: {
     txSig: string;
+    vaultPublicKey?: string;
+    lastValidBlockHeight?: number;
     side: "buy" | "sell";
     stock: StockMeta;
     amountUsd: number;
@@ -69,6 +75,27 @@ export interface ExecutionProviders {
     spotUsd: number;
   }) => Promise<ReconcileStatusResult>;
   nowMs: () => number;
+}
+
+function isDefinitivePreBroadcastRejection(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("simulation failed") ||
+    msg.includes("insufficient funds") ||
+    msg.includes("accountnotfound") ||
+    msg.includes("custom program error") ||
+    msg.includes("blockhash not found") ||
+    msg.includes("invalid account")
+  );
+}
+
+async function assertLockHeld(accountId: string, lockToken: string): Promise<void> {
+  const stillHeld = await verifyAccountLockOwner(accountId, lockToken);
+  if (!stillHeld) {
+    throw new Error(
+      "LOCK_EXPIRED: Account lock expired before persistence; aborting write to prevent overwriting newer state."
+    );
+  }
 }
 
 function assertNotBroadcastingInTests() {
@@ -86,19 +113,25 @@ const defaultProviders: ExecutionProviders = {
     assertNotBroadcastingInTests();
     const secret = decryptSecretKey(encryptedSecretKey);
     const kp = Keypair.fromSecretKey(secret);
-    const conn = new Connection(SOLANA_RPC, "confirmed");
-    const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
-    const swapB64 = await buildJupiterSwapTx({
+    const built = await buildJupiterSwapTxWithMeta({
       userPublicKey: kp.publicKey.toBase58(),
       quoteResponse: quote.rawQuoteResponse,
     });
-    const tx = VersionedTransaction.deserialize(Buffer.from(swapB64, "base64"));
+    const tx = VersionedTransaction.deserialize(Buffer.from(built.swapTransaction, "base64"));
     tx.sign([kp]);
     const txSig = encodeBase58(tx.signatures[0]);
+    // Extract the ACTUAL blockhash embedded in the signed transaction + Jupiter's matching lastValidBlockHeight
+    const actualBlockhash = tx.message.recentBlockhash;
+    let lastValidBlockHeight = built.lastValidBlockHeight;
+    if (!lastValidBlockHeight || lastValidBlockHeight <= 0) {
+      const conn = new Connection(SOLANA_RPC, "confirmed");
+      const latest = await conn.getLatestBlockhash("confirmed");
+      lastValidBlockHeight = latest.lastValidBlockHeight;
+    }
     return {
       txSig,
       serializedTxBase64: Buffer.from(tx.serialize()).toString("base64"),
-      blockhash,
+      blockhash: actualBlockhash,
       lastValidBlockHeight,
       routeLabel: quote.routeLabel,
       outAmount: quote.outAmount,
@@ -112,45 +145,57 @@ const defaultProviders: ExecutionProviders = {
       maxRetries: 2,
     });
   },
-  async checkTxStatus({ txSig, side, stock, amountUsd, expectedOutAmount, spotUsd }) {
+  async checkTxStatus({ txSig, vaultPublicKey, lastValidBlockHeight, stock, amountUsd, spotUsd }) {
     assertNotBroadcastingInTests();
     const conn = new Connection(SOLANA_RPC, "confirmed");
     const res = await conn.getSignatureStatuses([txSig], { searchTransactionHistory: true });
     const st = res.value[0];
-    if (!st) return { status: "pending" };
+    if (!st) {
+      // Only treat as expired when chain block height reliably exceeds tx's lastValidBlockHeight
+      if (lastValidBlockHeight && lastValidBlockHeight > 0) {
+        try {
+          const currentBlockHeight = await conn.getBlockHeight("confirmed");
+          if (currentBlockHeight > lastValidBlockHeight) {
+            return { status: "expired", currentBlockHeight };
+          }
+        } catch {
+          // Keep pending if block height cannot be verified
+        }
+      }
+      return { status: "pending" };
+    }
     if (st.err) return { status: "failed", error: JSON.stringify(st.err) };
     if (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized") {
-      // Extract actual fill/fee from parsed transaction when available
-      let filledShares =
-        side === "buy"
-          ? Number(expectedOutAmount) / 10 ** stock.decimals
-          : amountUsd / Math.max(0.01, spotUsd);
-      let feeUsd = 0.001;
       try {
         const parsed = await conn.getParsedTransaction(txSig, {
           commitment: "confirmed",
           maxSupportedTransactionVersion: 0,
         });
-        if (parsed?.meta) {
-          feeUsd = Number(((parsed.meta.fee / 1e9) * 150).toFixed(4));
-          const pre = parsed.meta.preTokenBalances ?? [];
-          const post = parsed.meta.postTokenBalances ?? [];
-          const stockPost = post.find((b) => b.mint === stock.mint);
-          const stockPre = pre.find((b) => b.mint === stock.mint);
-          if (stockPost) {
-            const delta = Math.abs(
-              Number(stockPost.uiTokenAmount.uiAmount ?? 0) -
-                Number(stockPre?.uiTokenAmount.uiAmount ?? 0)
-            );
-            if (delta > 0) filledShares = delta;
-          }
+        if (!parsed?.meta) {
+          return { status: "confirmed", accountingPending: true };
         }
+        const feeUsd = Number(((parsed.meta.fee / 1e9) * 150).toFixed(4));
+        const pre = parsed.meta.preTokenBalances ?? [];
+        const post = parsed.meta.postTokenBalances ?? [];
+        // Strictly attribute token deltas to the vault owner (not arbitrary pool/ATA accounts)
+        const matchOwner = (b: { mint: string; owner?: string }) =>
+          b.mint === stock.mint && (!vaultPublicKey || b.owner === vaultPublicKey);
+        const stockPost = post.find(matchOwner);
+        const stockPre = pre.find(matchOwner);
+        if (!stockPost && !stockPre) {
+          return { status: "confirmed", feeUsd, accountingPending: true };
+        }
+        const filledShares = Math.abs(
+          Number(stockPost?.uiTokenAmount?.uiAmount ?? 0) -
+            Number(stockPre?.uiTokenAmount?.uiAmount ?? 0)
+        );
+        const effectivePriceUsd =
+          filledShares > 0 ? Number((amountUsd / filledShares).toFixed(4)) : spotUsd;
+        return { status: "confirmed", filledShares, feeUsd, effectivePriceUsd, accountingPending: false };
       } catch {
-        // Fallback to expected quote amounts if parsed tx unavailable
+        // Chain metadata temporarily unavailable -> mark accountingPending rather than inventing fills
+        return { status: "confirmed", accountingPending: true };
       }
-      const effectivePriceUsd =
-        filledShares > 0 ? Number((amountUsd / filledShares).toFixed(4)) : spotUsd;
-      return { status: "confirmed", filledShares, feeUsd, effectivePriceUsd };
     }
     return { status: "pending" };
   },
@@ -425,7 +470,7 @@ export async function reconcileExecutionOnAccount(
   acc: AccountState,
   rec: ExecutionRecord
 ): Promise<ExecutionRecord> {
-  if (rec.status !== "submitted" && rec.status !== "outcome_unknown") return rec;
+  if (rec.status !== "submitted" && rec.status !== "outcome_unknown" && !rec.accountingPending) return rec;
   if (!rec.txSig) {
     rec.status = "failed";
     rec.reservationSettled = true;
@@ -440,6 +485,8 @@ export async function reconcileExecutionOnAccount(
 
   const check = await providers.checkTxStatus({
     txSig: rec.txSig,
+    vaultPublicKey: acc.agentVault?.publicKey,
+    lastValidBlockHeight: rec.lastValidBlockHeight,
     side: rec.side,
     stock,
     amountUsd: rec.amountUsd,
@@ -448,19 +495,31 @@ export async function reconcileExecutionOnAccount(
   });
 
   if (check.status === "confirmed") {
-    rec.filledShares = check.filledShares;
-    rec.feeUsd = check.feeUsd;
-    rec.effectivePriceUsd = check.effectivePriceUsd;
-    applyConfirmedLiveFill(acc, rec, nowMs);
-    appendLog(
-      acc,
-      {
-        source: rec.source === "rule_engine" ? "worker" : rec.source,
-        level: "success",
-        message: `Reconciled confirmed live ${rec.side.toUpperCase()} ${rec.symbol} (${rec.executionId}, tx ${rec.txSig.slice(0, 8)}...).`,
-      },
-      nowMs
-    );
+    if (check.accountingPending) {
+      rec.status = "confirmed";
+      rec.accountingPending = true;
+      rec.updatedAt = nowMs;
+      if (rec.side === "buy" && !rec.reservationSettled) {
+        rec.reservationSettled = true;
+        recordSpendEntry(acc, { amountUsd: rec.amountUsd, mode: "live", executionId: rec.executionId, nowMs });
+      }
+      rec.reason = "Confirmed on-chain; awaiting parsed token-delta metadata for final fill accounting.";
+    } else {
+      rec.accountingPending = false;
+      rec.filledShares = check.filledShares;
+      rec.feeUsd = check.feeUsd;
+      rec.effectivePriceUsd = check.effectivePriceUsd;
+      applyConfirmedLiveFill(acc, rec, nowMs);
+      appendLog(
+        acc,
+        {
+          source: rec.source === "rule_engine" ? "worker" : rec.source,
+          level: "success",
+          message: `Reconciled confirmed live ${rec.side.toUpperCase()} ${rec.symbol} (${rec.executionId}, tx ${rec.txSig.slice(0, 8)}...).`,
+        },
+        nowMs
+      );
+    }
   } else if (check.status === "failed") {
     rec.status = "failed";
     rec.reservationSettled = true;
@@ -472,6 +531,20 @@ export async function reconcileExecutionOnAccount(
         source: rec.source === "rule_engine" ? "worker" : rec.source,
         level: "error",
         message: `Live ${rec.symbol} tx failed on-chain; reservation released (${rec.executionId}).`,
+      },
+      nowMs
+    );
+  } else if (check.status === "expired") {
+    rec.status = "failed";
+    rec.reservationSettled = true;
+    rec.reason = `Transaction expired definitively (block height ${check.currentBlockHeight} > lastValidBlockHeight ${rec.lastValidBlockHeight}); reservation released.`;
+    rec.updatedAt = nowMs;
+    appendLog(
+      acc,
+      {
+        source: rec.source === "rule_engine" ? "worker" : rec.source,
+        level: "warn",
+        message: `Live ${rec.symbol} tx expired without landing; reservation released (${rec.executionId}).`,
       },
       nowMs
     );
@@ -497,7 +570,8 @@ export async function executeGuardedTrade(params: {
   idempotencyKey: string;
   ruleId?: string;
   occurrenceId?: string;
-  allowLiveFlagBypass?: boolean; // false for MCP; true only for direct verified owner vault swap
+  createdByMcpKey?: boolean;
+  allowLiveFlagBypass?: boolean; // false for MCP & MCP-created rules; true only for direct verified owner vault swap
   maxConfirmPolls?: number;
   pollIntervalMs?: number;
 }): Promise<ExecuteTradeOutcome> {
@@ -511,8 +585,9 @@ export async function executeGuardedTrade(params: {
     throw new Error("amountUsd must be a finite number >= 1.");
   }
 
-  // Enforce server-side live MCP feature flag (disabled by default!)
-  if (params.mode === "live" && params.source === "mcp" && !params.allowLiveFlagBypass && !isMcpLiveTradingEnabled()) {
+  // Enforce server-side live MCP feature flag for BOTH direct MCP calls AND MCP-created scheduled rules!
+  const isMcpOriginated = params.source === "mcp" || Boolean(params.createdByMcpKey);
+  if (params.mode === "live" && isMcpOriginated && !params.allowLiveFlagBypass && !isMcpLiveTradingEnabled()) {
     const blockedRec: ExecutionRecord = {
       executionId: `exec_${crypto.randomBytes(6).toString("hex")}`,
       idempotencyKey: params.idempotencyKey,
@@ -568,8 +643,9 @@ export async function executeGuardedTrade(params: {
           message: `Idempotency conflict: key "${params.idempotencyKey}" was already used with different parameters.`,
         };
       }
-      if (existing.status === "submitted" || existing.status === "outcome_unknown") {
+      if (existing.status === "submitted" || existing.status === "outcome_unknown" || existing.accountingPending) {
         await reconcileExecutionOnAccount(acc, existing);
+        await assertLockHeld(params.accountId, lockToken);
         await saveAccountToCloud(acc, nowMs);
       }
       return {
@@ -719,8 +795,9 @@ export async function executeGuardedTrade(params: {
         updatedAt: nowMs,
       };
       acc.executions.unshift(rec);
-      if (acc.executions.length > 100) acc.executions = acc.executions.slice(0, 100);
+      acc.executions = pruneExecutionsPreservingUnresolved(acc.executions, 100);
       appendLog(acc, { source: params.source === "rule_engine" ? "worker" : params.source, level: fill.ok ? "success" : "warn", message: fill.message }, nowMs);
+      await assertLockHeld(params.accountId, lockToken);
       await saveAccountToCloud(acc, nowMs);
       return { ok: fill.ok, execution: rec, guardrail: guard, message: fill.message };
     }
@@ -808,23 +885,37 @@ export async function executeGuardedTrade(params: {
       updatedAt: nowMs,
     };
     acc.executions.unshift(liveRec);
-    if (acc.executions.length > 100) acc.executions = acc.executions.slice(0, 100);
+    acc.executions = pruneExecutionsPreservingUnresolved(acc.executions, 100);
+    await assertLockHeld(params.accountId, lockToken);
     await saveAccountToCloud(acc, nowMs);
 
     // Broadcast signed transaction
     try {
       await providers.broadcastSignedTx(prepared.serializedTxBase64);
     } catch (err) {
-      liveRec.status = "failed";
-      liveRec.reservationSettled = true;
-      liveRec.reason = err instanceof Error ? err.message : "Broadcast failed before landing.";
+      const errMsg = err instanceof Error ? err.message : "Broadcast error";
+      if (isDefinitivePreBroadcastRejection(err)) {
+        liveRec.status = "failed";
+        liveRec.reservationSettled = true;
+        liveRec.reason = `Definitive pre-broadcast rejection: ${errMsg}`;
+      } else {
+        // AMBIGUOUS SEND (timeout / network / 5xx): tx may have landed! Keep outcome_unknown & HOLD reservation!
+        liveRec.status = "outcome_unknown";
+        liveRec.reservationSettled = false;
+        liveRec.reason = `Ambiguous RPC send error (${errMsg}); tx ${prepared.txSig.slice(0, 10)}... may have landed. Reservation held pending reconciliation.`;
+      }
       liveRec.updatedAt = providers.nowMs();
+      await assertLockHeld(params.accountId, lockToken);
       await saveAccountToCloud(acc, liveRec.updatedAt);
       return {
         ok: false,
         execution: liveRec,
         guardrail: guard,
-        message: `Broadcast failed: ${liveRec.reason}`,
+        retryGuidance:
+          liveRec.status === "outcome_unknown"
+            ? `Do NOT submit a replacement tx. Retry with idempotencyKey="${params.idempotencyKey}" to reconcile tx ${prepared.txSig}.`
+            : undefined,
+        message: liveRec.reason,
       };
     }
 
@@ -834,6 +925,8 @@ export async function executeGuardedTrade(params: {
     for (let i = 0; i < maxPolls; i++) {
       const check = await providers.checkTxStatus({
         txSig: prepared.txSig,
+        vaultPublicKey: acc.agentVault.publicKey,
+        lastValidBlockHeight: prepared.lastValidBlockHeight,
         side: params.side,
         stock,
         amountUsd: params.amountUsd,
@@ -842,10 +935,26 @@ export async function executeGuardedTrade(params: {
       });
 
       if (check.status === "confirmed") {
-        liveRec.filledShares = check.filledShares;
-        liveRec.feeUsd = check.feeUsd;
-        liveRec.effectivePriceUsd = check.effectivePriceUsd;
-        applyConfirmedLiveFill(acc, liveRec, providers.nowMs());
+        if (check.accountingPending) {
+          liveRec.status = "confirmed";
+          liveRec.accountingPending = true;
+          if (liveRec.side === "buy" && !liveRec.reservationSettled) {
+            liveRec.reservationSettled = true;
+            recordSpendEntry(acc, {
+              amountUsd: liveRec.amountUsd,
+              mode: "live",
+              executionId: liveRec.executionId,
+              nowMs: providers.nowMs(),
+            });
+          }
+          liveRec.reason = "Confirmed on-chain; awaiting parsed token-delta metadata.";
+        } else {
+          liveRec.accountingPending = false;
+          liveRec.filledShares = check.filledShares;
+          liveRec.feeUsd = check.feeUsd;
+          liveRec.effectivePriceUsd = check.effectivePriceUsd;
+          applyConfirmedLiveFill(acc, liveRec, providers.nowMs());
+        }
         appendLog(
           acc,
           {
@@ -855,20 +964,27 @@ export async function executeGuardedTrade(params: {
           },
           providers.nowMs()
         );
+        await assertLockHeld(params.accountId, lockToken);
         await saveAccountToCloud(acc, providers.nowMs());
         return {
           ok: true,
           execution: liveRec,
           guardrail: guard,
-          message: `Confirmed live ${params.side.toUpperCase()} ${liveRec.filledShares?.toFixed(5)} ${stock.symbol} at $${liveRec.effectivePriceUsd?.toFixed(2)}.`,
+          message: liveRec.accountingPending
+            ? `Confirmed on-chain (${prepared.txSig.slice(0, 8)}...); fill accounting pending metadata.`
+            : `Confirmed live ${params.side.toUpperCase()} ${liveRec.filledShares?.toFixed(5)} ${stock.symbol} at $${liveRec.effectivePriceUsd?.toFixed(2)}.`,
         };
       }
 
-      if (check.status === "failed") {
+      if (check.status === "failed" || check.status === "expired") {
         liveRec.status = "failed";
         liveRec.reservationSettled = true;
-        liveRec.reason = `Solana tx failed: ${check.error}`;
+        liveRec.reason =
+          check.status === "expired"
+            ? `Transaction expired definitively (height ${check.currentBlockHeight} > ${prepared.lastValidBlockHeight}); reservation released.`
+            : `Solana tx failed: ${check.error}`;
         liveRec.updatedAt = providers.nowMs();
+        await assertLockHeld(params.accountId, lockToken);
         await saveAccountToCloud(acc, liveRec.updatedAt);
         return {
           ok: false,
@@ -887,6 +1003,7 @@ export async function executeGuardedTrade(params: {
     liveRec.status = "outcome_unknown";
     liveRec.reason = `Transaction ${prepared.txSig.slice(0, 10)}... was submitted but confirmation timed out. Reservation held pending reconciliation.`;
     liveRec.updatedAt = providers.nowMs();
+    await assertLockHeld(params.accountId, lockToken);
     await saveAccountToCloud(acc, liveRec.updatedAt);
 
     return {

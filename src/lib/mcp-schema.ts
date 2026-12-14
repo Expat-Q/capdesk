@@ -76,9 +76,14 @@ export const MCP_TOOLS = [
         side: { type: "string", enum: ["buy", "sell"] },
         amountUsd: { type: "number", minimum: 1, description: "Order notional in USD (>= 1)" },
         mode: { type: "string", enum: ["paper", "live"], description: "Explicit execution mode (required)" },
-        idempotencyKey: { type: "string", description: "Durable idempotency key for safe retries" },
+        idempotencyKey: {
+          type: "string",
+          minLength: 4,
+          maxLength: 128,
+          description: "Required stable caller-supplied idempotency key for safe retries",
+        },
       },
-      required: ["symbol", "side", "amountUsd", "mode"],
+      required: ["symbol", "side", "amountUsd", "mode", "idempotencyKey"],
     },
   },
   {

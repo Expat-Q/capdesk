@@ -69,15 +69,24 @@ class MockAuthoritativeStorage implements AuthoritativeStorageAdapter {
     return out;
   }
 
-  async setLockNxEx(key: string, token: string): Promise<boolean> {
+  async setLockNxEx(key: string, token: string, _ttlSeconds?: number): Promise<boolean> {
+    void _ttlSeconds;
     this.checkHealth();
     if (this.locks.has(key)) return false;
     this.locks.set(key, token);
     return true;
   }
 
-  async delKey(key: string): Promise<void> {
-    this.locks.delete(key);
+  async releaseLockIfOwner(key: string, token: string): Promise<boolean> {
+    if (this.locks.get(key) === token) {
+      this.locks.delete(key);
+      return true;
+    }
+    return false;
+  }
+
+  async verifyLockOwner(key: string, token: string): Promise<boolean> {
+    return this.locks.get(key) === token;
   }
 }
 
@@ -342,7 +351,7 @@ describe("2. Scoped Permissions, No Silent Upgrade & Paper-Only Playground", () 
           method: "tools/call",
           params: {
             name: "capdesk_execute_trade",
-            arguments: { symbol: "SPYx", side: "buy", amountUsd: 10, mode: "paper" },
+            arguments: { symbol: "SPYx", side: "buy", amountUsd: 10, mode: "paper", idempotencyKey: "ro-test-1" },
           },
         },
       })
@@ -375,7 +384,7 @@ describe("2. Scoped Permissions, No Silent Upgrade & Paper-Only Playground", () 
           method: "tools/call",
           params: {
             name: "capdesk_execute_trade",
-            arguments: { symbol: "SPYx", side: "buy", amountUsd: 10, mode: "live" },
+            arguments: { symbol: "SPYx", side: "buy", amountUsd: 10, mode: "live", idempotencyKey: "paper-live-1" },
           },
         },
       })
@@ -487,6 +496,171 @@ describe("3. Trade Integrity, Idempotency, Concurrency & Timeout Reconciliation"
     const finalAcc = await loadAccountFromCloud(wallet);
     expect(finalAcc.orders.filter((o) => o.mode === "live")).toHaveLength(1);
     expect(finalAcc.spendLedger?.filter((s) => s.mode === "live")).toHaveLength(1);
+  });
+
+  it("holds reservation on ambiguous RPC send timeout, releases on definitive expiry, enforces live toggle on scheduled MCP rules, and fences expired locks", async () => {
+    const wallet = Keypair.generate().publicKey.toBase58();
+    const acc = createDefaultAccount(wallet, mockClockMs);
+    acc.agentVault = provisionScopedAgentVault();
+    acc.policy.dailyLimitUsd = 20;
+    acc.policy.perTxQuarantineMaxUsd = 25;
+    await saveAccountToCloud(acc, mockClockMs);
+
+    // 1. Ambiguous RPC send timeout -> status = outcome_unknown (NOT failed!) & reservation held
+    setExecutionProvidersForTests({
+      nowMs: () => mockClockMs,
+      getMarketSnapshot: async (stock, days) =>
+        ({
+          stock,
+          days,
+          currency: "USD",
+          currencyCode: "USD",
+          currencySymbol: "$",
+          fxRate: 1,
+          priceUsd: 600,
+          priceLocal: 600,
+          displayPrice: 600,
+          change24hPct: 0.5,
+          volume24hUsd: 5_000_000,
+          displayVolume24h: 5_000_000,
+          marketCapUsd: 100_000_000,
+          rsi14: 50,
+          sma20: 600,
+          sma20Local: 600,
+          displaySma20: 600,
+          trend: "neutral",
+          volatilityRisk: "low",
+          candles: [],
+          sourceEndpoint: "/mock/coingecko",
+        }) as unknown as Awaited<ReturnType<typeof import("@/lib/coingecko").fetchStockMarketSnapshot>>,
+      getJupiterQuote: async ({ inputMint, outputMint, amount }) => {
+        const out = String(Math.floor((Number(amount) / 1e6 / 600) * 1e8));
+        return {
+          inputMint,
+          outputMint,
+          inAmount: amount,
+          outAmount: out,
+          minOutAmount: out,
+          priceImpactPct: 0.05,
+          routeLabel: "MockJupiter",
+          quoteFetchedAt: mockClockMs,
+          rawQuoteResponse: {},
+        };
+      },
+      prepareSignedLiveTx: async ({ quote }) => ({
+        txSig: "AmbiguousSig111111111111111111111111111111111111111111",
+        serializedTxBase64: Buffer.from("mock-tx").toString("base64"),
+        blockhash: "ActualSignedBlockhash11111111111111111111111",
+        lastValidBlockHeight: 500_000,
+        routeLabel: quote.routeLabel,
+        outAmount: quote.outAmount,
+      }),
+      broadcastSignedTx: async () => {
+        broadcastCount += 1;
+        throw new Error("ETIMEDOUT: Solana RPC gateway timed out");
+      },
+      checkTxStatus: async () => ({ status: "expired", currentBlockHeight: 500_100 }),
+    });
+
+    const ambig = await executeGuardedTrade({
+      accountId: wallet,
+      mode: "live",
+      source: "vault",
+      symbol: "SPYx",
+      side: "buy",
+      amountUsd: 15,
+      idempotencyKey: "ambig-001",
+      allowLiveFlagBypass: true,
+    });
+    expect(ambig.ok).toBe(false);
+    expect(ambig.execution.status).toBe("outcome_unknown");
+    expect(ambig.execution.reservationSettled).toBe(false);
+    expect(broadcastCount).toBe(1);
+
+    // Retry reconciles definitive expiry (height 500100 > 500000) -> releases reservation WITHOUT a 2nd broadcast
+    const expiredRes = await executeGuardedTrade({
+      accountId: wallet,
+      mode: "live",
+      source: "vault",
+      symbol: "SPYx",
+      side: "buy",
+      amountUsd: 15,
+      idempotencyKey: "ambig-001",
+      allowLiveFlagBypass: true,
+    });
+    expect(expiredRes.execution.status).toBe("failed");
+    expect(expiredRes.execution.reservationSettled).toBe(true);
+    expect(broadcastCount).toBe(1);
+
+    // 2. Owner-checked lock release: wrong token cannot release another holder's lock
+    const locked = await storage.setLockNxEx(`capdesk:lock:${wallet}`, "owner-A", 45);
+    expect(locked).toBe(true);
+    expect(await storage.releaseLockIfOwner(`capdesk:lock:${wallet}`, "stale-B")).toBe(false);
+    expect(await storage.verifyLockOwner(`capdesk:lock:${wallet}`, "owner-A")).toBe(true);
+    expect(await storage.releaseLockIfOwner(`capdesk:lock:${wallet}`, "owner-A")).toBe(true);
+
+    // 3. Live MCP toggle enforcement on scheduled MCP-created live rules (pauses WITHOUT advancing nextRunAt!)
+    process.env.CAPDESK_ENABLE_MCP_LIVE_TRADING = "true";
+    const freshAcc = await loadAccountFromCloud(wallet);
+    const { record: liveKeyRec } = await issueAccountMcpKey(freshAcc, {
+      scope: "live_trade",
+      isVerifiedWallet: true,
+      explicitLiveOptIn: true,
+      nowMs: mockClockMs,
+    });
+    const originalDue = mockClockMs - 1000;
+    freshAcc.rules.unshift({
+      id: "rule_mcp_live_1",
+      accountId: wallet,
+      executionMode: "live",
+      createdByKeyId: liveKeyRec.keyId,
+      kind: "dca",
+      stockSymbol: "SPYx",
+      stockId: "sp500-xstock",
+      amountUsd: 10,
+      intervalMinutes: 5,
+      nextRunAt: originalDue,
+      executionsCount: 0,
+      summary: "Live MCP DCA",
+      active: true,
+      createdAt: mockClockMs - 60_000,
+    });
+    await saveAccountToCloud(freshAcc, mockClockMs);
+
+    // Turn live toggle OFF -> scheduled dispatch must pause rule & NOT advance nextRunAt
+    delete process.env.CAPDESK_ENABLE_MCP_LIVE_TRADING;
+    const evalOff = await runServerRuleEvaluation({
+      accountId: wallet,
+      nowMs: mockClockMs,
+      tickerOverrides: [{ symbol: "SPYx", priceUsd: 600, change24hPct: 0.5 }],
+    });
+    expect(evalOff.executedCount).toBe(0);
+    const afterOff = await loadAccountFromCloud(wallet);
+    const liveRule = afterOff.rules.find((r) => r.id === "rule_mcp_live_1");
+    expect(liveRule?.nextRunAt).toBe(originalDue);
+    expect(liveRule?.lastStatus).toMatch(/disabled/i);
+
+    // 4. Required idempotencyKey check on capdesk_execute_trade
+    const { rawKey: pKey } = await issueAccountMcpKey(afterOff, {
+      scope: "paper_trade",
+      isVerifiedWallet: true,
+      nowMs: mockClockMs,
+    });
+    const missingIdem = await mcpPost(
+      makeReq("http://localhost:3000/api/mcp", {
+        headers: { "x-capdesk-api-key": pKey },
+        body: {
+          jsonrpc: "2.0",
+          id: "no-idem",
+          method: "tools/call",
+          params: {
+            name: "capdesk_execute_trade",
+            arguments: { symbol: "SPYx", side: "buy", amountUsd: 10, mode: "paper" },
+          },
+        },
+      })
+    );
+    expect(missingIdem.status).toBe(400);
   });
 });
 

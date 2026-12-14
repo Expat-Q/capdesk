@@ -67,10 +67,15 @@ export async function fetchJupiterQuote(params: {
   };
 }
 
-export async function buildJupiterSwapTx(params: {
+export interface BuiltJupiterSwap {
+  swapTransaction: string;
+  lastValidBlockHeight: number;
+}
+
+export async function buildJupiterSwapTxWithMeta(params: {
   userPublicKey: string;
   quoteResponse: unknown;
-}): Promise<string> {
+}): Promise<BuiltJupiterSwap> {
   const res = await fetch(`${JUP_BASE}/swap`, {
     method: "POST",
     headers: jupHeaders(),
@@ -89,5 +94,16 @@ export async function buildJupiterSwapTx(params: {
     throw new Error(data.error || data.message || "Failed to build Jupiter swap transaction.");
   }
 
-  return data.swapTransaction as string;
+  return {
+    swapTransaction: data.swapTransaction as string,
+    lastValidBlockHeight: Number(data.lastValidBlockHeight ?? 0),
+  };
+}
+
+export async function buildJupiterSwapTx(params: {
+  userPublicKey: string;
+  quoteResponse: unknown;
+}): Promise<string> {
+  const built = await buildJupiterSwapTxWithMeta(params);
+  return built.swapTransaction;
 }

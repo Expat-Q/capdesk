@@ -456,9 +456,16 @@ export async function POST(req: NextRequest) {
       }
 
       const idempotencyKey =
-        typeof args.idempotencyKey === "string" && args.idempotencyKey.trim().length > 0
-          ? args.idempotencyKey.trim().slice(0, 128)
-          : `mcp_${crypto.randomBytes(10).toString("hex")}`;
+        typeof args.idempotencyKey === "string" ? args.idempotencyKey.trim() : "";
+      if (idempotencyKey.length < 4 || idempotencyKey.length > 128) {
+        return jsonRpcError(
+          id,
+          -32602,
+          "Invalid params: a stable caller-supplied idempotencyKey (4-128 chars) is required for capdesk_execute_trade.",
+          400,
+          protoVersion
+        );
+      }
 
       const outcome = await executeGuardedTrade({
         accountId: acc.accountId,
@@ -492,6 +499,7 @@ export async function POST(req: NextRequest) {
           filledShares: outcome.execution.filledShares ?? null,
           effectivePriceUsd: outcome.execution.effectivePriceUsd ?? null,
           feeUsd: outcome.execution.feeUsd ?? null,
+          accountingPending: Boolean(outcome.execution.accountingPending),
           txSig: outcome.execution.txSig ?? null,
           approvalId: outcome.execution.approvalId ?? null,
           guardrail: outcome.guardrail ?? null,

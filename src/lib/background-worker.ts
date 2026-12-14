@@ -7,10 +7,12 @@ import {
   ensureCloudStoreHydrated,
   getAllAccounts,
   isMcpKeyRecordActive,
+  isMcpLiveTradingEnabled,
   loadAccountFromCloud,
   saveAccountToCloud,
   type AccountState,
 } from "./store";
+import { isRealSolanaWallet } from "./wallet-auth";
 
 export async function runServerRuleEvaluation(params?: {
   accountId?: string;
@@ -57,11 +59,37 @@ export async function runServerRuleEvaluation(params?: {
     let modified = false;
     for (const r of acc.rules) {
       if (!r.active) continue;
-      // If rule was created via an MCP key, verify that key has not been revoked or expired
+      const boundMode = r.executionMode ?? "paper";
+
+      // Verify account binding
+      if (r.accountId && r.accountId !== acc.accountId) {
+        r.lastStatus = "Paused: rule account binding mismatch.";
+        modified = true;
+        continue;
+      }
+
+      // If rule was created via an MCP key, re-check key validity, scope, wallet eligibility, and live toggle
       if (r.createdByKeyId) {
         const keyRec = acc.mcpKeys?.find((k) => k.keyId === r.createdByKeyId);
         if (!isMcpKeyRecordActive(keyRec, nowMs)) {
           r.lastStatus = "Paused: MCP key that created this rule was revoked or expired.";
+          modified = true;
+          continue;
+        }
+        if (boundMode === "live") {
+          if (!isMcpLiveTradingEnabled()) {
+            // Pause WITHOUT advancing rule.nextRunAt!
+            r.lastStatus = "Paused: Live MCP trading toggle is disabled.";
+            modified = true;
+            continue;
+          }
+          if (keyRec!.scope !== "live_trade" || !isRealSolanaWallet(acc.accountId)) {
+            r.lastStatus = "Paused: MCP key lacks live_trade permission or verified wallet.";
+            modified = true;
+            continue;
+          }
+        } else if (keyRec!.scope === "read_only") {
+          r.lastStatus = "Paused: read_only MCP key cannot execute rules.";
           modified = true;
           continue;
         }
@@ -113,12 +141,16 @@ export async function runServerRuleEvaluation(params?: {
               idempotencyKey: occurrenceId,
               ruleId: rule.id,
               occurrenceId,
+              createdByMcpKey: Boolean(rule.createdByKeyId),
             });
 
             const afterAcc = await loadAccountFromCloud(acc.accountId, { nowMs });
             const afterRule = afterAcc.rules.find((r) => r.id === rule.id);
+            const afterExec = afterAcc.executions?.find((e) => e.idempotencyKey === occurrenceId);
             if (afterRule) {
-              if (outcome.ok && !outcome.deduplicated) {
+              // Advance rule schedule & execution count EXACTLY ONCE when confirmed (including after late reconciliation!)
+              if (outcome.ok && afterExec && !afterExec.ruleAdvanced) {
+                afterExec.ruleAdvanced = true;
                 executedCount++;
                 afterRule.executionsCount += 1;
                 afterRule.lastExecutedAt = nowMs;
