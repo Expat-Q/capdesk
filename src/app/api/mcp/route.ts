@@ -89,7 +89,7 @@ const MCP_TOOLS = [
 export async function GET() {
   ensureBackgroundWorkerStarted();
   return NextResponse.json({
-    name: "veil-solana-mcp",
+    name: "capdesk-mcp",
     version: "2.0.0",
     protocol: "MCP JSON-RPC 2.0",
     authHeader: "x-capdesk-api-key (copy from /guardrails; defaults to paper-demo sandbox if omitted)",
@@ -120,7 +120,7 @@ export async function POST(req: NextRequest) {
         result: {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "veil-solana-mcp", version: "2.0.0" },
+          serverInfo: { name: "capdesk-mcp", version: "2.0.0" },
         },
       });
     }
@@ -283,6 +283,24 @@ export async function POST(req: NextRequest) {
           inputMint,
           outputMint,
           rawAmount,
+        });
+        const shares =
+          side === "buy" ? Number(swap.outAmount) / 10 ** stock.decimals : amountUsd / snap.priceUsd;
+        if (side === "buy") {
+          acc.spend.dailySpentUsd = Number((acc.spend.dailySpentUsd + amountUsd).toFixed(2));
+          acc.spend.weeklySpentUsd = Number((acc.spend.weeklySpentUsd + amountUsd).toFixed(2));
+        }
+        acc.orders.unshift({
+          id: `mcp_${Date.now()}`,
+          mode: "live",
+          side,
+          symbol: stock.symbol,
+          amountUsd,
+          shares,
+          priceUsd: snap.priceUsd,
+          txSig: swap.txSig,
+          source: "mcp",
+          timestamp: Date.now(),
         });
         appendLog(acc, {
           source: "mcp",

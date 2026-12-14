@@ -6,7 +6,7 @@ import { TopNav } from "@/components/layout/TopNav";
 import { useVeilAgent } from "@/context/VeilAgentContext";
 
 export default function GuardrailsPage() {
-  const { policy, spend, mcpApiKey, updatePolicy, resetSandbox } = useVeilAgent();
+  const { policy, spend, mcpApiKey, updatePolicy, resetSandbox, refreshAccount } = useVeilAgent();
 
   const [perTx, setPerTx] = useState(policy.perTxQuarantineMaxUsd);
   const [daily, setDaily] = useState(policy.dailyLimitUsd);
@@ -75,6 +75,7 @@ export default function GuardrailsPage() {
       });
       const json = await res.json();
       setMcpOutput(JSON.stringify(json, null, 2));
+      await refreshAccount();
     } catch (err) {
       setMcpOutput(err instanceof Error ? err.message : "MCP test failed.");
     } finally {
@@ -283,7 +284,7 @@ export default function GuardrailsPage() {
                   JSON.stringify(
                     {
                       endpoint: "/api/mcp",
-                      headers: { "x-capdesk-api-key": mcpApiKey || "vsol_..." },
+                      headers: { "x-capdesk-api-key": mcpApiKey || "cdsk_..." },
                       autonomousTools: [
                         "capdesk_list_stocks",
                         "capdesk_analyze_stock",
@@ -309,7 +310,7 @@ export default function GuardrailsPage() {
               </h2>
               <p className="mt-0.5 text-[12px] text-inkMuted">
                 External AI agents pay $0.01 USDC on Solana via HTTP 402 for CapDesk&apos;s live
-                CoinGecko + Pyth + Multi-DEX stock signal — zero subscriptions or API keys.
+                CoinGecko + Multi-DEX stock signal — zero subscriptions or API keys.
               </p>
             </div>
             <a
