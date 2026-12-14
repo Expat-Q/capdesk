@@ -8,18 +8,27 @@ import {
 } from "@/lib/agent-vault";
 import {
   appendLog,
+  computeRollingSpend,
   loadAccountFromCloud,
+  recordSpendEntry,
   saveAccountToCloud,
   toPublicAccount,
 } from "@/lib/store";
+import { getVerifiedSessionWallet } from "@/lib/wallet-auth";
 import { evaluateTradeGuardrails } from "@/lib/guardrails";
 import { fetchStockMarketSnapshot } from "@/lib/coingecko";
 import { findStock, USDC_MINT } from "@/lib/stocks";
 
 export async function GET(req: NextRequest) {
   try {
-    const accountId = req.nextUrl.searchParams.get("accountId") || "paper-demo";
-    const acc = await loadAccountFromCloud(accountId);
+    const sessionWallet = getVerifiedSessionWallet(req);
+    if (!sessionWallet) {
+      return NextResponse.json(
+        { error: "WALLET_AUTH_REQUIRED", message: "Sign in with your Solana wallet to read your Agent Vault." },
+        { status: 401 }
+      );
+    }
+    const acc = await loadAccountFromCloud(sessionWallet);
     if (!acc.agentVault) {
       return NextResponse.json({ provisioned: false, balances: null });
     }
@@ -51,22 +60,17 @@ export async function POST(req: NextRequest) {
       confirmExport?: boolean;
     };
 
-    const accountId = body.accountId || "paper-demo";
-    const isRealWallet =
-      accountId !== "paper-demo" &&
-      !accountId.startsWith("guest_") &&
-      /^[1-9A-HJ-NP-Za-km-z]{32,48}$/.test(accountId);
-
-    if (!isRealWallet) {
+    const sessionWallet = getVerifiedSessionWallet(req);
+    if (!sessionWallet) {
       return NextResponse.json(
         {
-          error: "WALLET_REQUIRED",
-          message: "Connect your Solana wallet first to provision or operate a Live Agent Vault.",
+          error: "WALLET_AUTH_REQUIRED",
+          message: "Sign the one-time wallet ownership challenge first to operate your Agent Vault.",
         },
         { status: 401 }
       );
     }
-
+    const accountId = sessionWallet;
     const acc = await loadAccountFromCloud(accountId);
 
     if (body.action === "PROVISION") {
@@ -109,7 +113,7 @@ export async function POST(req: NextRequest) {
         amountUsd,
         change24hPct: snap.change24hPct,
         policy: acc.policy,
-        spend: acc.spend,
+        spend: computeRollingSpend(acc, "live"),
       });
 
       if (guard.status !== "AUTO_APPROVED") {
@@ -131,13 +135,15 @@ export async function POST(req: NextRequest) {
         inputMint,
         outputMint,
         rawAmount,
+        expectedSpotUsd: snap.priceUsd,
+        outputDecimals: stock.decimals,
+        maxSpreadPct: 2.5,
       });
 
       const shares =
         side === "buy" ? Number(res.outAmount) / 10 ** stock.decimals : amountUsd / snap.priceUsd;
       if (side === "buy") {
-        acc.spend.dailySpentUsd = Number((acc.spend.dailySpentUsd + amountUsd).toFixed(2));
-        acc.spend.weeklySpentUsd = Number((acc.spend.weeklySpentUsd + amountUsd).toFixed(2));
+        recordSpendEntry(acc, { amountUsd, mode: "live" });
       }
       acc.orders.unshift({
         id: `vault_${Date.now()}`,
@@ -182,7 +188,8 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.action === "SWEEP_SOL") {
-      const dest = body.destinationAddress || (accountId !== "paper-demo" ? accountId : "");
+      // Strictly restrict SOL sweep destination to the verified session wallet owner
+      const dest = sessionWallet;
       if (!dest) {
         return NextResponse.json(
           { error: "NO_DEST", message: "Connect your main Solana wallet to sweep funds back." },

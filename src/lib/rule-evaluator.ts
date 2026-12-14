@@ -73,7 +73,9 @@ export function evaluateActiveRules(params: {
     }
 
     if (rule.kind === "dca") {
-      const due = Boolean(params.forceDueDca) || !rule.nextRunAt || nowMs >= rule.nextRunAt;
+      // 15s lookahead tolerance prevents a rule due seconds after a tick from slipping a full cycle
+      const due =
+        Boolean(params.forceDueDca) || !rule.nextRunAt || nowMs + 15_000 >= rule.nextRunAt;
       if (!due) {
         const minsLeft = Math.max(1, Math.round(((rule.nextRunAt ?? nowMs) - nowMs) / 60_000));
         const etaLabel = minsLeft >= 120 ? `~${Math.round(minsLeft / 60)}h` : `~${minsLeft}m`;
@@ -101,6 +103,12 @@ export function evaluateActiveRules(params: {
         rule.intervalMinutes ?? (rule.cadence === "daily" ? 1440 : 7 * 1440);
       const intervalMs = Math.max(1, intervalMin) * 60_000;
 
+      // Anchor-preserving cadence grid: advance from rule.nextRunAt (not nowMs) to prevent cumulative drift
+      let anchoredNextRunAt = (rule.nextRunAt ?? nowMs) + intervalMs;
+      while (anchoredNextRunAt <= nowMs + 15_000) {
+        anchoredNextRunAt += intervalMs;
+      }
+
       if (guard.status === "AUTO_APPROVED") {
         runningSpend.dailySpentUsd += rule.amountUsd;
         runningSpend.weeklySpentUsd += rule.amountUsd;
@@ -115,7 +123,7 @@ export function evaluateActiveRules(params: {
           outcome: "EXECUTE",
           reason: `DCA triggered at live CoinGecko spot $${tick.priceUsd.toFixed(2)} — passed all guardrails.`,
           guardrail: guard,
-          nextRunAt: nowMs + intervalMs,
+          nextRunAt: anchoredNextRunAt,
         });
       } else {
         decisions.push({
@@ -134,7 +142,7 @@ export function evaluateActiveRules(params: {
               : "QUARANTINE",
           reason: guard.reasons.join(" "),
           guardrail: guard,
-          nextRunAt: nowMs + intervalMs,
+          nextRunAt: anchoredNextRunAt,
         });
       }
       continue;

@@ -6,6 +6,7 @@ import {
   type GuardrailPolicy,
   type GuardrailSpendState,
 } from "./guardrails";
+import { hashMcpApiKey } from "./wallet-auth";
 
 export interface StoredHolding {
   symbol: string;
@@ -59,6 +60,12 @@ export interface StoredOrder {
   timestamp: number;
 }
 
+export interface SpendLedgerEntry {
+  ts: number;
+  amountUsd: number;
+  mode: "paper" | "live";
+}
+
 export interface ActivityLogEntry {
   id: string;
   timestamp: number;
@@ -84,13 +91,20 @@ export interface AccountState {
   activityLog: ActivityLogEntry[];
   policy: GuardrailPolicy;
   spend: GuardrailSpendState;
-  mcpApiKey: string;
+  spendLedger?: SpendLedgerEntry[];
+  /** Legacy plaintext key migrated to mcpApiKeyHash on load; never returned in PublicAccountState */
+  mcpApiKey?: string;
+  mcpApiKeyHash?: string;
+  mcpKeyPrefix?: string;
   agentVault?: StoredAgentVault;
   lastRuleCheckAt: number | null;
   updatedAt: number;
 }
 
-export interface PublicAccountState extends Omit<AccountState, "agentVault"> {
+export interface PublicAccountState
+  extends Omit<AccountState, "agentVault" | "mcpApiKey" | "mcpApiKeyHash" | "spendLedger"> {
+  hasMcpKey: boolean;
+  mcpKeyPrefix?: string;
   agentVault?: {
     publicKey: string;
     createdAt: number;
@@ -100,6 +114,8 @@ export interface PublicAccountState extends Omit<AccountState, "agentVault"> {
 const DATA_DIR = path.join(process.cwd(), ".veilsol-data");
 const DATA_FILE = path.join(DATA_DIR, "accounts.json");
 const REDIS_HASH_KEY = "capdesk:accounts:v2";
+const ONE_DAY_MS = 24 * 60 * 60_000;
+const SEVEN_DAYS_MS = 7 * ONE_DAY_MS;
 
 function getRedisConfig(): { url: string; token: string } | null {
   const url = (
@@ -114,7 +130,10 @@ function getRedisConfig(): { url: string; token: string } | null {
   return url && token ? { url, token } : null;
 }
 
-async function redisCommand<T = unknown>(command: (string | number)[]): Promise<T | null> {
+async function redisCommand<T = unknown>(
+  command: (string | number)[],
+  opts?: { throwOnFailure?: boolean }
+): Promise<T | null> {
   const redis = getRedisConfig();
   if (!redis) return null;
   try {
@@ -126,11 +145,21 @@ async function redisCommand<T = unknown>(command: (string | number)[]): Promise<
       },
       body: JSON.stringify(command),
       cache: "no-store",
+      signal: AbortSignal.timeout(5000),
     });
-    if (!res.ok) return null;
-    const json = (await res.json()) as { result?: T };
+    if (!res.ok) {
+      if (opts?.throwOnFailure) {
+        throw new Error(`Upstash Redis HTTP ${res.status}`);
+      }
+      return null;
+    }
+    const json = (await res.json()) as { result?: T; error?: string };
+    if (json.error && opts?.throwOnFailure) {
+      throw new Error(`Upstash Redis error: ${json.error}`);
+    }
     return json.result ?? null;
-  } catch {
+  } catch (err) {
+    if (opts?.throwOnFailure) throw err;
     return null;
   }
 }
@@ -138,28 +167,142 @@ async function redisCommand<T = unknown>(command: (string | number)[]): Promise<
 const globalStore = globalThis as unknown as {
   __capdeskAccounts?: Map<string, AccountState>;
   __capdeskLoaded?: boolean;
+  __capdeskLocks?: Map<string, string>;
 };
 
+function getLocalLocks(): Map<string, string> {
+  if (!globalStore.__capdeskLocks) {
+    globalStore.__capdeskLocks = new Map();
+  }
+  return globalStore.__capdeskLocks;
+}
+
 /**
- * Always reads the latest authoritative state for a single accountId from Upstash Redis
- * (prevents stale warm-lambda overwrites and guarantees Agent Vault keys never disappear).
+ * Atomic per-account distributed lock (Upstash Redis SET NX EX + local mutex fallback)
+ * to prevent overlapping cron / manual evaluations from double-executing the same rule.
+ */
+export async function acquireAccountLock(
+  accountId: string,
+  ttlSeconds = 45
+): Promise<string | null> {
+  const token = crypto.randomBytes(12).toString("hex");
+  const locks = getLocalLocks();
+  if (locks.has(accountId)) return null;
+  locks.set(accountId, token);
+
+  const redis = getRedisConfig();
+  if (redis) {
+    const res = await redisCommand<string>([
+      "SET",
+      `capdesk:lock:${accountId}`,
+      token,
+      "NX",
+      "EX",
+      ttlSeconds,
+    ]);
+    if (res !== "OK") {
+      locks.delete(accountId);
+      return null;
+    }
+  }
+  return token;
+}
+
+export async function releaseAccountLock(accountId: string, token: string): Promise<void> {
+  const locks = getLocalLocks();
+  if (locks.get(accountId) === token) {
+    locks.delete(accountId);
+  }
+  if (getRedisConfig()) {
+    await redisCommand(["DEL", `capdesk:lock:${accountId}`]);
+  }
+}
+
+/**
+ * Computes rolling 24h and 7d spend for a specific execution mode ("paper" | "live"),
+ * automatically expiring entries older than 24h / 7d so caps actually roll over.
+ */
+export function computeRollingSpend(
+  acc: AccountState,
+  mode: "paper" | "live" = acc.executionMode,
+  nowMs = Date.now()
+): GuardrailSpendState {
+  const ledger = Array.isArray(acc.spendLedger) ? acc.spendLedger : [];
+  let daily = 0;
+  let weekly = 0;
+  for (const entry of ledger) {
+    if (entry.mode !== mode) continue;
+    const age = nowMs - entry.ts;
+    if (age <= SEVEN_DAYS_MS && age >= -60_000) {
+      weekly += entry.amountUsd;
+      if (age <= ONE_DAY_MS) {
+        daily += entry.amountUsd;
+      }
+    }
+  }
+  return {
+    dailySpentUsd: Number(daily.toFixed(2)),
+    weeklySpentUsd: Number(weekly.toFixed(2)),
+  };
+}
+
+export function recordSpendEntry(
+  acc: AccountState,
+  params: { amountUsd: number; mode: "paper" | "live"; nowMs?: number }
+) {
+  const nowMs = params.nowMs ?? Date.now();
+  if (!Array.isArray(acc.spendLedger)) acc.spendLedger = [];
+  acc.spendLedger.push({
+    ts: nowMs,
+    amountUsd: Number(params.amountUsd.toFixed(2)),
+    mode: params.mode,
+  });
+  // Prune entries older than 7 days
+  acc.spendLedger = acc.spendLedger.filter((e) => nowMs - e.ts <= SEVEN_DAYS_MS);
+  acc.spend = computeRollingSpend(acc, acc.executionMode, nowMs);
+}
+
+function normalizeAccount(acc: AccountState): AccountState {
+  if (!Array.isArray(acc.spendLedger)) acc.spendLedger = [];
+  // Migrate any legacy plaintext mcpApiKey to SHA-256 hash
+  if (acc.mcpApiKey && !acc.mcpApiKeyHash) {
+    acc.mcpApiKeyHash = hashMcpApiKey(acc.mcpApiKey);
+    acc.mcpKeyPrefix = `${acc.mcpApiKey.slice(0, 9)}...`;
+    delete acc.mcpApiKey;
+  }
+  acc.spend = computeRollingSpend(acc, acc.executionMode);
+  return acc;
+}
+
+export function rotateAccountMcpKey(acc: AccountState): string {
+  const rawKey = `cdsk_${crypto.randomBytes(20).toString("hex")}`;
+  acc.mcpApiKeyHash = hashMcpApiKey(rawKey);
+  acc.mcpKeyPrefix = `${rawKey.slice(0, 9)}...`;
+  delete acc.mcpApiKey;
+  return rawKey;
+}
+
+/**
+ * Always reads the latest authoritative state for a single accountId from Upstash Redis.
+ * Fails closed in production if Redis is configured and unreachable.
  */
 export async function loadAccountFromCloud(accountId = "paper-demo"): Promise<AccountState> {
   const cleanId = (accountId || "paper-demo").trim() || "paper-demo";
-  const raw = await redisCommand<string>(["HGET", REDIS_HASH_KEY, cleanId]);
-  if (typeof raw === "string" && raw.length > 2) {
-    try {
-      const parsed = JSON.parse(raw) as AccountState;
+  const redis = getRedisConfig();
+  if (redis) {
+    const raw = await redisCommand<string>(["HGET", REDIS_HASH_KEY, cleanId], {
+      throwOnFailure: process.env.NODE_ENV === "production",
+    });
+    if (typeof raw === "string" && raw.length > 2) {
+      const parsed = normalizeAccount(JSON.parse(raw) as AccountState);
       if (parsed && parsed.accountId) {
         getMap().set(cleanId, parsed);
         return parsed;
       }
-    } catch {
-      // ignore malformed entry
     }
   }
   const acc = getOrCreateAccount(cleanId);
-  if (getRedisConfig()) {
+  if (redis) {
     await saveAccountToCloud(acc);
   }
   return acc;
@@ -167,20 +310,20 @@ export async function loadAccountFromCloud(accountId = "paper-demo"): Promise<Ac
 
 /**
  * Strictly awaited per-account save to Upstash Redis + local disk fallback.
- * MUST be awaited before returning any mutating API response on Vercel Serverless.
+ * Throws if Redis write fails in production so callers never falsely report success.
  */
 export async function saveAccountToCloud(acc: AccountState): Promise<void> {
+  acc.spend = computeRollingSpend(acc, acc.executionMode);
   acc.updatedAt = Date.now();
   getMap().set(acc.accountId, acc);
   persistStore();
   if (getRedisConfig()) {
-    await redisCommand(["HSET", REDIS_HASH_KEY, acc.accountId, JSON.stringify(acc)]);
+    await redisCommand(["HSET", REDIS_HASH_KEY, acc.accountId, JSON.stringify(acc)], {
+      throwOnFailure: process.env.NODE_ENV === "production",
+    });
   }
 }
 
-/**
- * Loads ALL accounts from Upstash Redis (used by 24/7 cron & MCP API key lookup).
- */
 export async function ensureCloudStoreHydrated(): Promise<void> {
   if (!getRedisConfig()) return;
   const flat = await redisCommand<string[]>(["HGETALL", REDIS_HASH_KEY]);
@@ -191,7 +334,7 @@ export async function ensureCloudStoreHydrated(): Promise<void> {
     const val = flat[i + 1];
     if (!key || !val) continue;
     try {
-      const parsed = JSON.parse(val) as AccountState;
+      const parsed = normalizeAccount(JSON.parse(val) as AccountState);
       if (parsed && parsed.accountId) {
         map.set(key, parsed);
       }
@@ -220,7 +363,7 @@ function getMap(): Map<string, AccountState> {
         const raw = fs.readFileSync(DATA_FILE, "utf8");
         const parsed = JSON.parse(raw) as Record<string, AccountState>;
         for (const [k, v] of Object.entries(parsed)) {
-          globalStore.__capdeskAccounts.set(k, v);
+          globalStore.__capdeskAccounts.set(k, normalizeAccount(v));
         }
       }
     } catch {
@@ -246,6 +389,7 @@ export function persistStore() {
 }
 
 export function createDefaultAccount(accountId: string): AccountState {
+  const initialKey = `cdsk_${crypto.randomBytes(20).toString("hex")}`;
   return {
     accountId,
     executionMode: "paper",
@@ -265,7 +409,9 @@ export function createDefaultAccount(accountId: string): AccountState {
     ],
     policy: { ...DEFAULT_GUARDRAIL_POLICY },
     spend: { dailySpentUsd: 0, weeklySpentUsd: 0 },
-    mcpApiKey: `vsol_${crypto.randomBytes(16).toString("hex")}`,
+    spendLedger: [],
+    mcpApiKeyHash: hashMcpApiKey(initialKey),
+    mcpKeyPrefix: `${initialKey.slice(0, 9)}...`,
     lastRuleCheckAt: null,
     updatedAt: Date.now(),
   };
@@ -290,22 +436,33 @@ export function getAllAccounts(): AccountState[] {
 export function findAccountByMcpKey(apiKey: string): AccountState | undefined {
   const clean = apiKey.trim();
   if (!clean) return undefined;
+  const incomingHash = hashMcpApiKey(clean);
   for (const acc of getMap().values()) {
-    if (acc.mcpApiKey === clean) return acc;
+    if (acc.mcpApiKeyHash && acc.mcpApiKeyHash === incomingHash) return acc;
+    if (acc.mcpApiKey && acc.mcpApiKey === clean) return acc;
   }
   return undefined;
 }
 
 export function saveAccount(acc: AccountState) {
+  acc.spend = computeRollingSpend(acc, acc.executionMode);
   acc.updatedAt = Date.now();
   getMap().set(acc.accountId, acc);
   persistStore();
 }
 
+/**
+ * Public account serializer: strips encrypted vault secrets AND MCP API credentials.
+ */
 export function toPublicAccount(acc: AccountState): PublicAccountState {
-  const { agentVault, ...rest } = acc;
+  const { agentVault, mcpApiKey: _rawKey, mcpApiKeyHash, spendLedger: _ledger, ...rest } = acc;
+  void _rawKey;
+  void _ledger;
   return {
     ...rest,
+    spend: computeRollingSpend(acc, acc.executionMode),
+    hasMcpKey: Boolean(mcpApiKeyHash),
+    mcpKeyPrefix: acc.mcpKeyPrefix,
     agentVault: agentVault
       ? { publicKey: agentVault.publicKey, createdAt: agentVault.createdAt }
       : undefined,
@@ -337,7 +494,7 @@ export function applyPaperOrderOnAccount(
   }
 ): { ok: boolean; message: string; shares: number } {
   const { side, symbol, amountUsd, priceUsd, source } = params;
-  if (priceUsd <= 0 || amountUsd <= 0) {
+  if (!Number.isFinite(priceUsd) || !Number.isFinite(amountUsd) || priceUsd <= 0 || amountUsd <= 0) {
     return { ok: false, message: "Invalid price or amount.", shares: 0 };
   }
   const shares = amountUsd / priceUsd;
@@ -360,8 +517,7 @@ export function applyPaperOrderOnAccount(
         (existing.shares * existing.avgCostUsd + shares * priceUsd) / totalShares;
       acc.holdings[symbol] = { symbol, shares: totalShares, avgCostUsd };
     }
-    acc.spend.dailySpentUsd = Number((acc.spend.dailySpentUsd + amountUsd).toFixed(2));
-    acc.spend.weeklySpentUsd = Number((acc.spend.weeklySpentUsd + amountUsd).toFixed(2));
+    recordSpendEntry(acc, { amountUsd, mode: "paper" });
   } else {
     const existing = acc.holdings[symbol];
     if (!existing || existing.shares * priceUsd < amountUsd * 0.98) {

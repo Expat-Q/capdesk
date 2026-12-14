@@ -1,5 +1,5 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
-import { parseFastPathIntent } from "@/lib/ai-copilot";
+import { detectExplicitCurrencyCode, parseFastPathIntent } from "@/lib/ai-copilot";
 import { fetchAllStockTickers, fetchStockMarketSnapshot } from "@/lib/coingecko";
 import {
   DEFAULT_GUARDRAIL_POLICY,
@@ -8,8 +8,9 @@ import {
   type GuardrailSpendState,
 } from "@/lib/guardrails";
 import { runGeminiStockAgent } from "@/lib/llm-agent";
-import { type StockMeta } from "@/lib/stocks";
-import { loadAccountFromCloud } from "@/lib/store";
+import { SOLANA_STOCKS, type StockMeta } from "@/lib/stocks";
+import { computeRollingSpend, loadAccountFromCloud } from "@/lib/store";
+import { resolveAuthorizedAccount } from "@/lib/wallet-auth";
 
 async function buildTradeResponse(params: {
   engine: string;
@@ -101,13 +102,43 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "EMPTY_PROMPT", message: "Prompt is required." }, { status: 400 });
     }
 
+    const auth = resolveAuthorizedAccount(req, body.accountId);
+    if (!auth.ok) {
+      return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+    }
+
     // Always use authoritative server-side policy & rolling spend from Upstash Redis
-    const serverAcc = await loadAccountFromCloud(body.accountId || "paper-demo");
+    const serverAcc = await loadAccountFromCloud(auth.accountId);
     const policy = serverAcc.policy ?? DEFAULT_GUARDRAIL_POLICY;
-    const spend = serverAcc.spend ?? { dailySpentUsd: 0, weeklySpentUsd: 0 };
+    const spend = computeRollingSpend(serverAcc, serverAcc.executionMode);
+
+    // Resolve server-side CoinGecko FX rate for any explicit currency symbol in the prompt
+    // (prevents ₦27,000 in USD mode from becoming $27,000 or €20 in NGN mode from using NGN rate!)
+    const fxRatesByCode: Record<string, number> = {};
+    const explicitCode = detectExplicitCurrencyCode(prompt);
+    const codesToResolve = new Set<string>();
+    if (explicitCode && explicitCode !== "USD") codesToResolve.add(explicitCode);
+    if (body.currencyCode && body.currencyCode.toUpperCase() !== "USD") {
+      codesToResolve.add(body.currencyCode.toUpperCase());
+    }
+    for (const code of codesToResolve) {
+      try {
+        const fxSnap = await fetchStockMarketSnapshot(SOLANA_STOCKS[0], 1, code);
+        if (fxSnap.fxRate && fxSnap.fxRate > 0) {
+          fxRatesByCode[code] = fxSnap.fxRate;
+        }
+      } catch {
+        // Leave unset so parser refuses to misprice with a fake rate of 1
+      }
+    }
+
+    const activeCode = (body.currencyCode || "USD").toUpperCase();
+    const resolvedActiveFx = activeCode === "USD" ? 1 : fxRatesByCode[activeCode];
+
     const intent = parseFastPathIntent(prompt, {
-      currencyCode: body.currencyCode,
-      fxRate: body.fxRate,
+      currencyCode: activeCode,
+      fxRate: resolvedActiveFx,
+      fxRatesByCode,
     });
 
     // Tier 1 FastPath: Instant deterministic execution for explicit commands

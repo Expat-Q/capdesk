@@ -58,6 +58,9 @@ const DEFAULT_WELCOME_MESSAGE: CopilotChatItem = {
 interface VeilAgentContextValue {
   accountId: string;
   isWalletConnected: boolean;
+  isWalletVerified: boolean;
+  verifyingWallet: boolean;
+  verifyWalletOwnership: () => Promise<boolean>;
   loadingAccount: boolean;
   displayCurrency: string;
   currencySymbol: string;
@@ -74,6 +77,8 @@ interface VeilAgentContextValue {
   policy: GuardrailPolicy;
   spend: { dailySpentUsd: number; weeklySpentUsd: number };
   mcpApiKey: string;
+  mcpKeyPrefix: string;
+  rotateMcpKey: () => Promise<string | null>;
   agentVault?: { publicKey: string; createdAt: number };
   vaultBalances: VaultBalances | null;
   evaluatingRules: boolean;
@@ -125,8 +130,11 @@ interface VeilAgentContextValue {
 const VeilAgentContext = createContext<VeilAgentContextValue | null>(null);
 
 export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
-  const { publicKey } = useWallet();
+  const { publicKey, signMessage } = useWallet();
   const [guestId, setGuestId] = useState<string>("paper-demo");
+  const [verifiedWallet, setVerifiedWallet] = useState<string | null>(null);
+  const [verifyingWallet, setVerifyingWallet] = useState<boolean>(false);
+  const [ephemeralMcpKey, setEphemeralMcpKey] = useState<string>("");
 
   useEffect(() => {
     try {
@@ -148,7 +156,47 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const isWalletConnected = Boolean(publicKey);
-  const accountId = publicKey ? publicKey.toBase58() : guestId;
+  const walletAddr = publicKey ? publicKey.toBase58() : null;
+  const isWalletVerified = Boolean(walletAddr && verifiedWallet === walletAddr);
+  const accountId = isWalletVerified && walletAddr ? walletAddr : guestId;
+
+  // Clear server session cookie on wallet disconnect
+  useEffect(() => {
+    if (!walletAddr && verifiedWallet) {
+      setVerifiedWallet(null);
+      setEphemeralMcpKey("");
+      fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    }
+  }, [walletAddr, verifiedWallet]);
+
+  const verifyWalletOwnership = useCallback(async (): Promise<boolean> => {
+    if (!walletAddr || !signMessage) return false;
+    setVerifyingWallet(true);
+    try {
+      const nonceRes = await fetch(`/api/auth/nonce?wallet=${encodeURIComponent(walletAddr)}`);
+      const nonceJson = await nonceRes.json();
+      if (!nonceRes.ok || !nonceJson.message) return false;
+
+      const msgBytes = new TextEncoder().encode(String(nonceJson.message));
+      const sigBytes = await signMessage(msgBytes);
+      let binary = "";
+      for (let i = 0; i < sigBytes.length; i++) binary += String.fromCharCode(sigBytes[i]);
+      const signatureBase64 = btoa(binary);
+
+      const verifyRes = await fetch("/api/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ wallet: walletAddr, signatureBase64 }),
+      });
+      if (!verifyRes.ok) return false;
+      setVerifiedWallet(walletAddr);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setVerifyingWallet(false);
+    }
+  }, [walletAddr, signMessage]);
 
   const [account, setAccount] = useState<PublicAccountState | null>(null);
   const [loadingAccount, setLoadingAccount] = useState<boolean>(true);
@@ -235,6 +283,19 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAccount = useCallback(async () => {
     try {
+      // Check if an existing verified session matches the connected wallet
+      if (walletAddr && verifiedWallet !== walletAddr) {
+        const probe = await fetch(`/api/account?accountId=${encodeURIComponent(walletAddr)}`);
+        if (probe.ok) {
+          const pj = await probe.json();
+          if (pj.authenticatedWallet === walletAddr && pj.account) {
+            setVerifiedWallet(walletAddr);
+            setAccount(pj.account as PublicAccountState);
+            setLoadingAccount(false);
+            return;
+          }
+        }
+      }
       const res = await fetch(`/api/account?accountId=${encodeURIComponent(accountId)}`);
       const json = await res.json();
       if (res.ok && json.account) {
@@ -245,7 +306,7 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoadingAccount(false);
     }
-  }, [accountId]);
+  }, [accountId, walletAddr, verifiedWallet]);
 
   useEffect(() => {
     setLoadingAccount(true);
@@ -273,11 +334,23 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
 
   const setExecutionMode = useCallback(
     async (mode: "paper" | "live") => {
-      if (mode === "live" && !isWalletConnected) return;
+      if (mode === "live" && !isWalletVerified) {
+        const ok = await verifyWalletOwnership();
+        if (!ok) return;
+      }
       await postAccountAction("SET_MODE", { mode });
     },
-    [postAccountAction, isWalletConnected]
+    [postAccountAction, isWalletVerified, verifyWalletOwnership]
   );
+
+  const rotateMcpKey = useCallback(async (): Promise<string | null> => {
+    const json = await postAccountAction("ROTATE_MCP_KEY");
+    if (typeof json?.mcpApiKey === "string") {
+      setEphemeralMcpKey(json.mcpApiKey);
+      return json.mcpApiKey;
+    }
+    return null;
+  }, [postAccountAction]);
 
   const updatePolicy = useCallback(
     async (partial: Partial<GuardrailPolicy>) => {
@@ -391,7 +464,7 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
   }, [accountId]);
 
   const provisionVault = useCallback(async () => {
-    if (!isWalletConnected) return;
+    if (!isWalletVerified) return;
     const res = await fetch("/api/vault", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -400,7 +473,7 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
     const json = await res.json();
     if (json.account) setAccount(json.account as PublicAccountState);
     if (json.balances) setVaultBalances(json.balances as VaultBalances);
-  }, [accountId, isWalletConnected]);
+  }, [accountId, isWalletVerified]);
 
   const sweepVaultSol = useCallback(async () => {
     const res = await fetch("/api/vault", {
@@ -428,13 +501,16 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
       value={{
         accountId,
         isWalletConnected,
+        isWalletVerified,
+        verifyingWallet,
+        verifyWalletOwnership,
         loadingAccount,
         displayCurrency: curMeta.code,
         currencySymbol: curMeta.symbol,
         fxRate,
         setDisplayCurrency,
         formatMoney,
-        executionMode: isWalletConnected ? (account?.executionMode ?? "paper") : "paper",
+        executionMode: isWalletVerified ? (account?.executionMode ?? "paper") : "paper",
         paperCashUsd: account?.paperCashUsd ?? 10000,
         holdings: account?.holdings ?? {},
         rules: account?.rules ?? [],
@@ -443,7 +519,9 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
         activityLog: account?.activityLog ?? [],
         policy: account?.policy ?? DEFAULT_GUARDRAIL_POLICY,
         spend: account?.spend ?? { dailySpentUsd: 0, weeklySpentUsd: 0 },
-        mcpApiKey: account?.mcpApiKey ?? "",
+        mcpApiKey: ephemeralMcpKey,
+        mcpKeyPrefix: account?.mcpKeyPrefix ?? "",
+        rotateMcpKey,
         agentVault: account?.agentVault,
         vaultBalances,
         evaluatingRules,

@@ -2,12 +2,16 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   appendLog,
   applyPaperOrderOnAccount,
+  computeRollingSpend,
   createDefaultAccount,
   loadAccountFromCloud,
+  recordSpendEntry,
+  rotateAccountMcpKey,
   saveAccountToCloud,
   toPublicAccount,
   type StoredRule,
 } from "@/lib/store";
+import { resolveAuthorizedAccount } from "@/lib/wallet-auth";
 import { ensureBackgroundWorkerStarted, runServerRuleEvaluation } from "@/lib/background-worker";
 import {
   DEFAULT_GUARDRAIL_POLICY,
@@ -17,9 +21,15 @@ import {
 
 export async function GET(req: NextRequest) {
   ensureBackgroundWorkerStarted();
-  const accountId = req.nextUrl.searchParams.get("accountId") || "paper-demo";
-  const acc = await loadAccountFromCloud(accountId);
-  return NextResponse.json({ account: toPublicAccount(acc) });
+  const auth = resolveAuthorizedAccount(req, req.nextUrl.searchParams.get("accountId") || undefined);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const acc = await loadAccountFromCloud(auth.accountId);
+  return NextResponse.json({
+    account: toPublicAccount(acc),
+    authenticatedWallet: auth.isVerifiedWallet ? auth.accountId : null,
+  });
 }
 
 export async function POST(req: NextRequest) {
@@ -30,20 +40,34 @@ export async function POST(req: NextRequest) {
       action?: string;
       payload?: Record<string, unknown>;
     };
-    const accountId = body.accountId || "paper-demo";
+    const auth = resolveAuthorizedAccount(req, body.accountId);
+    if (!auth.ok) {
+      return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+    }
+    const accountId = auth.accountId;
     const acc = await loadAccountFromCloud(accountId);
     const p = body.payload ?? {};
 
+    if (body.action === "ROTATE_MCP_KEY") {
+      const freshKey = rotateAccountMcpKey(acc);
+      appendLog(acc, {
+        source: "manual",
+        level: "warn",
+        message: `Rotated scoped MCP API key (${acc.mcpKeyPrefix}). Previous key revoked.`,
+      });
+      await saveAccountToCloud(acc);
+      return NextResponse.json({
+        mcpApiKey: freshKey,
+        account: toPublicAccount(acc),
+      });
+    }
+
     if (body.action === "SET_MODE") {
-      const isRealWallet =
-        accountId !== "paper-demo" &&
-        !accountId.startsWith("guest_") &&
-        /^[1-9A-HJ-NP-Za-km-z]{32,48}$/.test(accountId);
-      if (p.mode === "live" && !isRealWallet) {
+      if (p.mode === "live" && !auth.isVerifiedWallet) {
         return NextResponse.json(
           {
             error: "WALLET_REQUIRED",
-            message: "Connect your Solana wallet first to enable Live Solana mode.",
+            message: "Sign in with your Solana wallet first to enable Live Solana mode.",
             account: toPublicAccount(acc),
           },
           { status: 401 }
@@ -96,7 +120,7 @@ export async function POST(req: NextRequest) {
         const guard = evaluateTradeGuardrails({
           amountUsd,
           policy: acc.policy,
-          spend: acc.spend,
+          spend: computeRollingSpend(acc, "paper"),
         });
         if (guard.status === "BLOCKED_FROZEN" || guard.status === "BLOCKED_CAP_EXCEEDED") {
           const msg = `Blocked by Guardrails: ${guard.reasons.join(" ")}`;
@@ -136,8 +160,7 @@ export async function POST(req: NextRequest) {
       const side = p.side === "sell" ? "sell" : "buy";
       const amountUsd = Number(p.amountUsd ?? 0);
       if (side === "buy") {
-        acc.spend.dailySpentUsd = Number((acc.spend.dailySpentUsd + amountUsd).toFixed(2));
-        acc.spend.weeklySpentUsd = Number((acc.spend.weeklySpentUsd + amountUsd).toFixed(2));
+        recordSpendEntry(acc, { amountUsd, mode: "live" });
       }
       acc.orders.unshift({
         id: `live_${Date.now()}`,

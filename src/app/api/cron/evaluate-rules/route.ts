@@ -5,9 +5,19 @@ import {
   loadAccountFromCloud,
   toPublicAccount,
 } from "@/lib/store";
+import { resolveAuthorizedAccount } from "@/lib/wallet-auth";
 
-// GET: called by Vercel Cron / Render cron-job.org every minute to evaluate all accounts 24/7
-export async function GET() {
+// GET: called by authenticated Vercel Cron / external 1-min pinger to evaluate all accounts 24/7
+export async function GET(req: NextRequest) {
+  const cronSecret = process.env.CRON_SECRET?.trim();
+  if (cronSecret) {
+    const authHeader = req.headers.get("authorization") || "";
+    const querySecret = req.nextUrl.searchParams.get("secret") || "";
+    if (authHeader !== `Bearer ${cronSecret}` && querySecret !== cronSecret) {
+      return NextResponse.json({ ok: false, error: "UNAUTHORIZED_CRON" }, { status: 401 });
+    }
+  }
+
   await ensureCloudStoreHydrated();
   ensureBackgroundWorkerStarted();
   try {
@@ -21,16 +31,19 @@ export async function GET() {
   }
 }
 
-// POST: called by UI ("Check Prices Now" / "Run Due DCA Now") for a specific account
+// POST: called by UI ("Check Prices Now" / "Run Due DCA Now") for the authenticated caller's account
 export async function POST(req: NextRequest) {
-  await ensureCloudStoreHydrated();
   ensureBackgroundWorkerStarted();
   try {
     const body = (await req.json()) as {
       accountId?: string;
       forceDueDca?: boolean;
     };
-    const accountId = body.accountId || "paper-demo";
+    const auth = resolveAuthorizedAccount(req, body.accountId);
+    if (!auth.ok) {
+      return NextResponse.json({ ok: false, error: auth.error, message: auth.message }, { status: auth.status });
+    }
+    const accountId = auth.accountId;
     const summary = await runServerRuleEvaluation({
       accountId,
       forceDueDca: Boolean(body.forceDueDca),

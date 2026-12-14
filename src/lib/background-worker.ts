@@ -1,11 +1,15 @@
 ﻿import { fetchAllStockTickers } from "./coingecko";
 import { evaluateActiveRules, type RuleEvalDecision } from "./rule-evaluator";
 import {
+  acquireAccountLock,
   appendLog,
   applyPaperOrderOnAccount,
+  computeRollingSpend,
   ensureCloudStoreHydrated,
   getAllAccounts,
   loadAccountFromCloud,
+  recordSpendEntry,
+  releaseAccountLock,
   saveAccountToCloud,
   type AccountState,
 } from "./store";
@@ -45,162 +49,172 @@ export async function runServerRuleEvaluation(params?: {
   let quarantinedCount = 0;
   const allDecisions: Array<{ accountId: string; decision: RuleEvalDecision }> = [];
 
-  for (const acc of accountsWithRules) {
-    const decisions = evaluateActiveRules({
-      rules: acc.rules,
-      tickers: tickerQuotes,
-      holdingsBySymbol: acc.holdings,
-      policy: acc.policy,
-      spend: acc.spend,
-      forceDueDca: Boolean(params?.forceDueDca),
-    });
+  for (const rawAcc of accountsWithRules) {
+    const lockToken = await acquireAccountLock(rawAcc.accountId, 45);
+    if (!lockToken) continue;
 
-    acc.lastRuleCheckAt = Date.now();
+    try {
+      const acc = await loadAccountFromCloud(rawAcc.accountId);
+      const currentSpend = computeRollingSpend(acc, acc.executionMode);
+      const decisions = evaluateActiveRules({
+        rules: acc.rules,
+        tickers: tickerQuotes,
+        holdingsBySymbol: acc.holdings,
+        policy: acc.policy,
+        spend: currentSpend,
+        forceDueDca: Boolean(params?.forceDueDca),
+      });
 
-    for (const d of decisions) {
-      allDecisions.push({ accountId: acc.accountId, decision: d });
-      const rule = acc.rules.find((r) => r.id === d.ruleId);
-      if (!rule) continue;
+      acc.lastRuleCheckAt = Date.now();
 
-      if (d.outcome === "EXECUTE") {
-        if (acc.executionMode === "paper") {
-          const fill = applyPaperOrderOnAccount(acc, {
-            side: d.side,
-            symbol: d.stockSymbol,
-            amountUsd: d.amountUsd,
-            priceUsd: d.livePriceUsd,
-            source: "rule_engine",
-          });
-          if (fill.ok) {
-            executedCount++;
-            rule.executionsCount += 1;
-            rule.lastExecutedAt = Date.now();
-            if (d.nextRunAt) rule.nextRunAt = d.nextRunAt;
-            if (d.deactivateAfterExec) rule.active = false;
-            rule.lastStatus = `Auto-executed at $${d.livePriceUsd.toFixed(2)} (${new Date().toLocaleTimeString()})`;
-            appendLog(acc, {
-              source: "worker",
-              level: "success",
-              message: `Autonomous ${rule.kind.toUpperCase()} filled: ${d.side.toUpperCase()} $${d.amountUsd.toFixed(2)} ${d.stockSymbol} @ $${d.livePriceUsd.toFixed(2)} (Cash: $${acc.paperCashUsd.toFixed(2)}).`,
+      for (const d of decisions) {
+        allDecisions.push({ accountId: acc.accountId, decision: d });
+        const rule = acc.rules.find((r) => r.id === d.ruleId);
+        if (!rule) continue;
+
+        if (d.outcome === "EXECUTE") {
+          if (acc.executionMode === "paper") {
+            const fill = applyPaperOrderOnAccount(acc, {
+              side: d.side,
+              symbol: d.stockSymbol,
+              amountUsd: d.amountUsd,
+              priceUsd: d.livePriceUsd,
+              source: "rule_engine",
             });
-          } else {
-            rule.lastStatus = `Skipped: ${fill.message}`;
-            appendLog(acc, {
-              source: "worker",
-              level: "warn",
-              message: `Rule ${rule.summary} skipped — ${fill.message}`,
-            });
-          }
-        } else {
-          // Live Solana Autonomous Execution via Scoped Agent Vault
-          const stockMeta = findStock(d.stockSymbol);
-          if (!acc.agentVault || !stockMeta) {
-            rule.lastStatus = "Live mode requires a funded Scoped Agent Vault (provision in Vault tab).";
-            appendLog(acc, {
-              source: "worker",
-              level: "warn",
-              message: `Rule ${rule.summary} triggered at $${d.livePriceUsd.toFixed(2)} — provision & fund your Scoped Agent Vault for autonomous Solana signing.`,
-            });
-          } else {
-            try {
-              const inputMint = d.side === "buy" ? USDC_MINT : stockMeta.mint;
-              const outputMint = d.side === "buy" ? stockMeta.mint : USDC_MINT;
-              const rawAmount =
-                d.side === "buy"
-                  ? String(Math.floor(d.amountUsd * 1e6))
-                  : String(Math.floor((d.amountUsd / d.livePriceUsd) * 10 ** stockMeta.decimals));
-
-              const swapRes = await executeAutonomousVaultSwap({
-                encryptedSecretKey: acc.agentVault.encryptedSecretKey,
-                inputMint,
-                outputMint,
-                rawAmount,
-              });
-
-              const shares =
-                d.side === "buy"
-                  ? Number(swapRes.outAmount) / 10 ** stockMeta.decimals
-                  : d.amountUsd / d.livePriceUsd;
-
+            if (fill.ok) {
               executedCount++;
               rule.executionsCount += 1;
               rule.lastExecutedAt = Date.now();
               if (d.nextRunAt) rule.nextRunAt = d.nextRunAt;
               if (d.deactivateAfterExec) rule.active = false;
-              rule.lastStatus = `Live Solana swap sent via Agent Vault (${swapRes.txSig.slice(0, 8)}...)`;
-
-              if (d.side === "buy") {
-                acc.spend.dailySpentUsd = Number((acc.spend.dailySpentUsd + d.amountUsd).toFixed(2));
-                acc.spend.weeklySpentUsd = Number((acc.spend.weeklySpentUsd + d.amountUsd).toFixed(2));
-              }
-              acc.orders.unshift({
-                id: `live_${Date.now()}`,
-                mode: "live",
-                side: d.side,
-                symbol: d.stockSymbol,
-                amountUsd: d.amountUsd,
-                shares,
-                priceUsd: d.livePriceUsd,
-                txSig: swapRes.txSig,
-                source: "rule_engine",
-                timestamp: Date.now(),
-              });
+              rule.lastStatus = `Auto-executed at $${d.livePriceUsd.toFixed(2)} (${new Date().toLocaleTimeString()})`;
               appendLog(acc, {
                 source: "worker",
                 level: "success",
-                message: `Autonomous Vault Swap confirmed on Solana: ${d.side.toUpperCase()} $${d.amountUsd} ${d.stockSymbol} via ${swapRes.routeLabel} (${swapRes.txSig.slice(0, 8)}...).`,
+                message: `Autonomous ${rule.kind.toUpperCase()} filled: ${d.side.toUpperCase()} $${d.amountUsd.toFixed(2)} ${d.stockSymbol} @ $${d.livePriceUsd.toFixed(2)} (Cash: $${acc.paperCashUsd.toFixed(2)}).`,
               });
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : "Vault swap failed (check USDC/SOL balance).";
-              rule.lastStatus = `Vault execution paused: ${msg}`;
+            } else {
+              rule.lastStatus = `Skipped: ${fill.message}`;
               appendLog(acc, {
                 source: "worker",
-                level: "error",
-                message: `Autonomous Vault Swap failed for ${d.stockSymbol}: ${msg}`,
+                level: "warn",
+                message: `Rule ${rule.summary} skipped — ${fill.message}`,
               });
             }
+          } else {
+            const stockMeta = findStock(d.stockSymbol);
+            if (!acc.agentVault || !stockMeta) {
+              rule.lastStatus = "Live mode requires a funded Scoped Agent Vault (provision in Vault tab).";
+              appendLog(acc, {
+                source: "worker",
+                level: "warn",
+                message: `Rule ${rule.summary} triggered at $${d.livePriceUsd.toFixed(2)} — provision & fund your Scoped Agent Vault for autonomous Solana signing.`,
+              });
+            } else {
+              try {
+                const inputMint = d.side === "buy" ? USDC_MINT : stockMeta.mint;
+                const outputMint = d.side === "buy" ? stockMeta.mint : USDC_MINT;
+                const rawAmount =
+                  d.side === "buy"
+                    ? String(Math.floor(d.amountUsd * 1e6))
+                    : String(Math.floor((d.amountUsd / d.livePriceUsd) * 10 ** stockMeta.decimals));
+
+                const swapRes = await executeAutonomousVaultSwap({
+                  encryptedSecretKey: acc.agentVault.encryptedSecretKey,
+                  inputMint,
+                  outputMint,
+                  rawAmount,
+                  expectedSpotUsd: d.livePriceUsd,
+                  outputDecimals: stockMeta.decimals,
+                  maxSpreadPct: 2.5,
+                });
+
+                const shares =
+                  d.side === "buy"
+                    ? Number(swapRes.outAmount) / 10 ** stockMeta.decimals
+                    : d.amountUsd / d.livePriceUsd;
+
+                executedCount++;
+                rule.executionsCount += 1;
+                rule.lastExecutedAt = Date.now();
+                if (d.nextRunAt) rule.nextRunAt = d.nextRunAt;
+                if (d.deactivateAfterExec) rule.active = false;
+                rule.lastStatus = `Live Solana swap confirmed (${swapRes.txSig.slice(0, 8)}...)`;
+
+                if (d.side === "buy") {
+                  recordSpendEntry(acc, { amountUsd: d.amountUsd, mode: "live" });
+                }
+                acc.orders.unshift({
+                  id: `live_${Date.now()}`,
+                  mode: "live",
+                  side: d.side,
+                  symbol: d.stockSymbol,
+                  amountUsd: d.amountUsd,
+                  shares,
+                  priceUsd: d.livePriceUsd,
+                  txSig: swapRes.txSig,
+                  source: "rule_engine",
+                  timestamp: Date.now(),
+                });
+                appendLog(acc, {
+                  source: "worker",
+                  level: "success",
+                  message: `Autonomous Vault Swap confirmed on Solana: ${d.side.toUpperCase()} $${d.amountUsd} ${d.stockSymbol} via ${swapRes.routeLabel} (${swapRes.txSig.slice(0, 8)}...).`,
+                });
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : "Vault swap failed (check USDC/SOL balance).";
+                rule.lastStatus = `Vault execution paused: ${msg}`;
+                appendLog(acc, {
+                  source: "worker",
+                  level: "error",
+                  message: `Autonomous Vault Swap failed for ${d.stockSymbol}: ${msg}`,
+                });
+              }
+            }
           }
-        }
-      } else if (d.outcome === "QUARANTINE") {
-        quarantinedCount++;
-        rule.lastStatus = `Quarantined: ${d.reason}`;
-        const alreadyQueued = acc.pendingTriggers.some((t) => t.ruleId === d.ruleId);
-        if (!alreadyQueued) {
-          acc.pendingTriggers.unshift({
-            id: `trg_${d.ruleId}_${Date.now()}`,
-            ruleId: d.ruleId,
-            stockSymbol: d.stockSymbol,
-            side: d.side,
-            amountUsd: d.amountUsd,
-            livePriceUsd: d.livePriceUsd,
-            reason: d.reason,
-            kind: "quarantined",
-            deactivateAfterExec: d.deactivateAfterExec,
-            nextRunAt: d.nextRunAt,
-            createdAt: Date.now(),
-          });
-        }
-        appendLog(acc, {
-          source: "worker",
-          level: "warn",
-          message: `HitL Quarantine triggered on ${rule.summary}: ${d.reason}`,
-        });
-      } else if (d.outcome === "BLOCKED_CAP" || d.outcome === "BLOCKED_FROZEN") {
-        const nextStatus = `Paused (Hard Guardrail): ${d.reason}`;
-        if (rule.lastStatus !== nextStatus) {
-          rule.lastStatus = nextStatus;
+        } else if (d.outcome === "QUARANTINE") {
+          quarantinedCount++;
+          rule.lastStatus = `Quarantined: ${d.reason}`;
+          const alreadyQueued = acc.pendingTriggers.some((t) => t.ruleId === d.ruleId);
+          if (!alreadyQueued) {
+            acc.pendingTriggers.unshift({
+              id: `trg_${d.ruleId}_${Date.now()}`,
+              ruleId: d.ruleId,
+              stockSymbol: d.stockSymbol,
+              side: d.side,
+              amountUsd: d.amountUsd,
+              livePriceUsd: d.livePriceUsd,
+              reason: d.reason,
+              kind: "quarantined",
+              deactivateAfterExec: d.deactivateAfterExec,
+              nextRunAt: d.nextRunAt,
+              createdAt: Date.now(),
+            });
+          }
           appendLog(acc, {
             source: "worker",
             level: "warn",
-            message: `Hard Stop on ${rule.summary} — ${d.reason}`,
+            message: `HitL Quarantine triggered on ${rule.summary}: ${d.reason}`,
           });
+        } else if (d.outcome === "BLOCKED_CAP" || d.outcome === "BLOCKED_FROZEN") {
+          const nextStatus = `Paused (Hard Guardrail): ${d.reason}`;
+          if (rule.lastStatus !== nextStatus) {
+            rule.lastStatus = nextStatus;
+            appendLog(acc, {
+              source: "worker",
+              level: "warn",
+              message: `Hard Stop on ${rule.summary} — ${d.reason}`,
+            });
+          }
+        } else {
+          rule.lastStatus = d.reason;
         }
-      } else {
-        rule.lastStatus = d.reason;
       }
-    }
 
-    await saveAccountToCloud(acc);
+      await saveAccountToCloud(acc);
+    } finally {
+      await releaseAccountLock(rawAcc.accountId, lockToken);
+    }
   }
 
   return {

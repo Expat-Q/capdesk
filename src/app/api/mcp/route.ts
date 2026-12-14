@@ -6,9 +6,10 @@ import { findStock, SOLANA_STOCKS, USDC_MINT } from "@/lib/stocks";
 import {
   appendLog,
   applyPaperOrderOnAccount,
+  computeRollingSpend,
   ensureCloudStoreHydrated,
   findAccountByMcpKey,
-  loadAccountFromCloud,
+  recordSpendEntry,
   saveAccountToCloud,
   toPublicAccount,
 } from "@/lib/store";
@@ -101,8 +102,8 @@ export async function POST(req: NextRequest) {
   ensureBackgroundWorkerStarted();
   try {
     await ensureCloudStoreHydrated();
-    const apiKey = req.headers.get("x-capdesk-api-key") ?? "";
-    const acc = (apiKey ? findAccountByMcpKey(apiKey) : undefined) ?? (await loadAccountFromCloud("paper-demo"));
+    const apiKey = (req.headers.get("x-capdesk-api-key") ?? "").trim();
+    const acc = apiKey ? findAccountByMcpKey(apiKey) : undefined;
 
     const rpc = (await req.json()) as {
       jsonrpc?: string;
@@ -178,6 +179,12 @@ export async function POST(req: NextRequest) {
       }
 
       if (toolName === "capdesk_get_portfolio") {
+        if (!acc) {
+          return NextResponse.json(
+            { jsonrpc: "2.0", id, error: { code: -32001, message: "Unauthorized: valid x-capdesk-api-key required." } },
+            { status: 401 }
+          );
+        }
         return NextResponse.json({
           jsonrpc: "2.0",
           id,
@@ -188,16 +195,36 @@ export async function POST(req: NextRequest) {
       }
 
       if (toolName === "capdesk_execute_trade") {
-        const stock = findStock(String(args.symbol ?? "SPYx")) ?? SOLANA_STOCKS[1];
+        if (!acc) {
+          return NextResponse.json(
+            { jsonrpc: "2.0", id, error: { code: -32001, message: "Unauthorized: valid x-capdesk-api-key required." } },
+            { status: 401 }
+          );
+        }
+        const stock = findStock(String(args.symbol ?? ""));
+        if (!stock) {
+          return NextResponse.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown xStock symbol: ${String(args.symbol ?? "")}` },
+          });
+        }
         const side = args.side === "sell" ? "sell" : "buy";
-        const amountUsd = Math.max(1, Number(args.amountUsd ?? 10));
+        const amountUsd = Number(args.amountUsd ?? 0);
+        if (!Number.isFinite(amountUsd) || amountUsd < 1) {
+          return NextResponse.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "amountUsd must be a finite number >= 1." },
+          });
+        }
         const snap = await fetchStockMarketSnapshot(stock, 30);
 
         const guard = evaluateTradeGuardrails({
           amountUsd,
           change24hPct: snap.change24hPct,
           policy: acc.policy,
-          spend: acc.spend,
+          spend: computeRollingSpend(acc, acc.executionMode),
         });
 
         if (guard.status !== "AUTO_APPROVED") {
@@ -283,12 +310,14 @@ export async function POST(req: NextRequest) {
           inputMint,
           outputMint,
           rawAmount,
+          expectedSpotUsd: snap.priceUsd,
+          outputDecimals: stock.decimals,
+          maxSpreadPct: 2.5,
         });
         const shares =
           side === "buy" ? Number(swap.outAmount) / 10 ** stock.decimals : amountUsd / snap.priceUsd;
         if (side === "buy") {
-          acc.spend.dailySpentUsd = Number((acc.spend.dailySpentUsd + amountUsd).toFixed(2));
-          acc.spend.weeklySpentUsd = Number((acc.spend.weeklySpentUsd + amountUsd).toFixed(2));
+          recordSpendEntry(acc, { amountUsd, mode: "live" });
         }
         acc.orders.unshift({
           id: `mcp_${Date.now()}`,
@@ -318,7 +347,20 @@ export async function POST(req: NextRequest) {
       }
 
       if (toolName === "capdesk_create_rule") {
-        const stock = findStock(String(args.symbol ?? "SPYx")) ?? SOLANA_STOCKS[1];
+        if (!acc) {
+          return NextResponse.json(
+            { jsonrpc: "2.0", id, error: { code: -32001, message: "Unauthorized: valid x-capdesk-api-key required." } },
+            { status: 401 }
+          );
+        }
+        const stock = findStock(String(args.symbol ?? ""));
+        if (!stock) {
+          return NextResponse.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown xStock symbol: ${String(args.symbol ?? "")}` },
+          });
+        }
         const kind = args.kind === "dip_buy" ? "dip_buy" : "dca";
         const amountUsd = Math.max(1, Number(args.amountUsd ?? 20));
         const intervalMinutes = Math.max(1, Number(args.intervalMinutes ?? 60));
@@ -363,15 +405,24 @@ export async function POST(req: NextRequest) {
       }
 
       if (toolName === "capdesk_quote_trade") {
-        const stock = findStock(String(args.symbol ?? "SPYx")) ?? SOLANA_STOCKS[1];
+        const stock = findStock(String(args.symbol ?? ""));
+        if (!stock) {
+          return NextResponse.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown xStock symbol: ${String(args.symbol ?? "")}` },
+          });
+        }
         const amountUsd = Math.max(1, Number(args.amountUsd ?? 10));
         const snap = await fetchStockMarketSnapshot(stock, 30);
-        const guardrail = evaluateTradeGuardrails({
-          amountUsd,
-          change24hPct: snap.change24hPct,
-          policy: acc.policy,
-          spend: acc.spend,
-        });
+        const guardrail = acc
+          ? evaluateTradeGuardrails({
+              amountUsd,
+              change24hPct: snap.change24hPct,
+              policy: acc.policy,
+              spend: computeRollingSpend(acc, acc.executionMode),
+            })
+          : null;
         const quote = await fetchJupiterQuote({
           inputMint: USDC_MINT,
           outputMint: stock.mint,

@@ -6,7 +6,7 @@ import { TopNav } from "@/components/layout/TopNav";
 import { useVeilAgent } from "@/context/VeilAgentContext";
 
 export default function GuardrailsPage() {
-  const { policy, spend, mcpApiKey, updatePolicy, resetSandbox, refreshAccount } = useVeilAgent();
+  const { policy, spend, mcpApiKey, mcpKeyPrefix, rotateMcpKey, updatePolicy, resetSandbox, refreshAccount } = useVeilAgent();
 
   const [perTx, setPerTx] = useState(policy.perTxQuarantineMaxUsd);
   const [daily, setDaily] = useState(policy.dailyLimitUsd);
@@ -238,21 +238,35 @@ export default function GuardrailsPage() {
               </a>
             </div>
 
-            {/* Personal MCP API Key */}
-            <div className="rounded-control border border-borderSubtle bg-obsidian p-3 space-y-1">
-              <div className="flex items-center justify-between font-mono text-[10px] uppercase text-inkMuted">
-                <span>Your `x-capdesk-api-key` (Scoped to your Vault &amp; Caps)</span>
-                <button
-                  type="button"
-                  onClick={copyKey}
-                  className="inline-flex items-center gap-1 text-emeraldAccent hover:underline"
-                >
-                  {copiedKey ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                  {copiedKey ? "Copied" : "Copy Key"}
-                </button>
+            {/* Personal MCP API Key (Hashed server-side; shown once on rotate) */}
+            <div className="rounded-control border border-borderSubtle bg-obsidian p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 font-mono text-[10px] uppercase text-inkMuted">
+                <span>Your `x-capdesk-api-key` (SHA-256 Hashed on Server)</span>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => rotateMcpKey()}
+                    className="text-skyAccent hover:underline"
+                  >
+                    {mcpApiKey ? "Rotate Key" : "Generate / Rotate Key"}
+                  </button>
+                  {mcpApiKey && (
+                    <button
+                      type="button"
+                      onClick={copyKey}
+                      className="inline-flex items-center gap-1 text-emeraldAccent hover:underline"
+                    >
+                      {copiedKey ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      {copiedKey ? "Copied" : "Copy"}
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="font-mono text-[11px] text-ink break-all">
-                {mcpApiKey || "Loading..."}
+                {mcpApiKey ||
+                  (mcpKeyPrefix
+                    ? `${mcpKeyPrefix}•••••••• (hashed — click "Generate / Rotate Key" to issue a new key)`
+                    : 'Click "Generate / Rotate Key" to issue a scoped key')}
               </div>
             </div>
 
@@ -306,7 +320,7 @@ export default function GuardrailsPage() {
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-borderSubtle pb-3">
             <div>
               <h2 className="font-mono text-[12px] font-semibold uppercase tracking-wider text-ink">
-                x402 Solana Micropayments (`/api/x402/signal`) &amp; Agent Registry
+                x402 Solana HTTP 402 Challenge Demo (`/api/x402/signal`) &amp; Agent Registry
               </h2>
               <p className="mt-0.5 text-[12px] text-inkMuted">
                 External AI agents pay $0.01 USDC on Solana via HTTP 402 for CapDesk&apos;s live

@@ -36,11 +36,34 @@ export function exportVaultPrivateKeyBase58(encryptedSecretKey: string): string 
 }
 
 function getEncryptionKey(): Buffer {
-  const secret =
-    process.env.VEIL_VAULT_SECRET?.trim() ||
-    process.env.COINGECKO_API_KEY?.trim() ||
-    "capdesk-local-dev-vault-key-change-in-prod";
+  const secret = process.env.VEIL_VAULT_SECRET?.trim() || "";
+  if (!secret) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("VEIL_VAULT_SECRET is required in production for Agent Vault operations.");
+    }
+    return crypto.createHash("sha256").update("capdesk-local-dev-vault-key-change-in-prod").digest();
+  }
   return crypto.createHash("sha256").update(secret).digest();
+}
+
+async function confirmSignatureOnChain(conn: Connection, txSig: string, timeoutMs = 18_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await conn.getSignatureStatuses([txSig], { searchTransactionHistory: true });
+    const status = res.value[0];
+    if (status) {
+      if (status.err) {
+        throw new Error(`Solana transaction failed on-chain: ${JSON.stringify(status.err)}`);
+      }
+      if (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized") {
+        return;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  throw new Error(
+    `Transaction ${txSig.slice(0, 10)}... was submitted but not confirmed within ${Math.round(timeoutMs / 1000)}s. Verify on Solscan before retrying.`
+  );
 }
 
 export function encryptSecretKey(secretKey: Uint8Array): string {
@@ -130,7 +153,10 @@ export async function executeAutonomousVaultSwap(params: {
   outputMint: string;
   rawAmount: string;
   slippageBps?: number;
-}): Promise<{ txSig: string; outAmount: string; routeLabel: string }> {
+  expectedSpotUsd?: number;
+  outputDecimals?: number;
+  maxSpreadPct?: number;
+}): Promise<{ txSig: string; outAmount: string; routeLabel: string; confirmed: true }> {
   const secret = decryptSecretKey(params.encryptedSecretKey);
   const kp = Keypair.fromSecretKey(secret);
   const conn = new Connection(SOLANA_RPC, "confirmed");
@@ -141,6 +167,27 @@ export async function executeAutonomousVaultSwap(params: {
     amount: params.rawAmount,
     slippageBps: params.slippageBps ?? 100,
   });
+
+  // Enforce CoinGecko Spot vs. Jupiter Executable Quote spread gate on the exact signed quote
+  if (
+    params.inputMint === USDC_MINT &&
+    params.expectedSpotUsd &&
+    params.expectedSpotUsd > 0 &&
+    params.outputDecimals
+  ) {
+    const inUsd = Number(params.rawAmount) / 1e6;
+    const outShares = Number(quote.outAmount) / 10 ** params.outputDecimals;
+    if (outShares > 0) {
+      const impliedPriceUsd = inUsd / outShares;
+      const spreadPct = Math.abs((impliedPriceUsd - params.expectedSpotUsd) / params.expectedSpotUsd) * 100;
+      const maxSpread = params.maxSpreadPct ?? 2.5;
+      if (spreadPct > maxSpread) {
+        throw new Error(
+          `Blocked by Spread Guardrail: Jupiter quote ($${impliedPriceUsd.toFixed(2)}) deviates ${spreadPct.toFixed(2)}% from CoinGecko spot ($${params.expectedSpotUsd.toFixed(2)}, max ${maxSpread}%).`
+        );
+      }
+    }
+  }
 
   const swapB64 = await buildJupiterSwapTx({
     userPublicKey: kp.publicKey.toBase58(),
@@ -155,10 +202,13 @@ export async function executeAutonomousVaultSwap(params: {
     maxRetries: 2,
   });
 
+  await confirmSignatureOnChain(conn, txSig);
+
   return {
     txSig,
     outAmount: quote.outAmount,
     routeLabel: quote.routeLabel,
+    confirmed: true,
   };
 }
 

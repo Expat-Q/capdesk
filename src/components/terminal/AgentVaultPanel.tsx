@@ -81,6 +81,9 @@ export function AgentVaultPanel() {
   const { publicKey, connected, sendTransaction } = useWallet();
   const {
     accountId,
+    isWalletVerified,
+    verifyingWallet,
+    verifyWalletOwnership,
     agentVault,
     vaultBalances,
     provisionVault,
@@ -218,6 +221,28 @@ export function AgentVaultPanel() {
             in the top bar to provision your personal Scoped Agent Vault. Your vault is bound 1:1 to
             your Solana wallet so funds can never be lost or shared.
           </p>
+        </div>
+      ) : !isWalletVerified ? (
+        <div className="rounded-control border border-emeraldAccent/40 bg-obsidian p-4 space-y-3 text-center">
+          <div className="inline-flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase text-emeraldAccent">
+            <KeyRound className="h-3.5 w-3.5" />
+            Verify Wallet Ownership
+          </div>
+          <p className="text-[12px] leading-relaxed text-inkMuted">
+            Sign a free, one-time off-chain message to prove you own{" "}
+            <span className="font-mono text-ink">
+              {publicKey.toBase58().slice(0, 6)}…{publicKey.toBase58().slice(-4)}
+            </span>{" "}
+            before accessing your Agent Vault.
+          </p>
+          <button
+            type="button"
+            disabled={verifyingWallet}
+            onClick={() => verifyWalletOwnership()}
+            className="h-10 w-full rounded-control bg-emeraldAccent font-mono text-[12px] font-bold uppercase text-[#06140F] hover:bg-emerald-400 disabled:opacity-50"
+          >
+            {verifyingWallet ? "Waiting for Signature..." : "Sign In With Solana Wallet"}
+          </button>
         </div>
       ) : !agentVault ? (
         <button

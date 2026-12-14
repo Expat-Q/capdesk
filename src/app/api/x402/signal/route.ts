@@ -2,7 +2,7 @@
 import { fetchStockMarketSnapshot } from "@/lib/coingecko";
 import { getEcosystemIntel } from "@/lib/solana-ecosystem";
 import { findStock, USDC_MINT } from "@/lib/stocks";
-import { findAccountByMcpKey, getOrCreateAccount } from "@/lib/store";
+import { ensureCloudStoreHydrated, findAccountByMcpKey } from "@/lib/store";
 
 const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const PRICE_MICRO_USDC = "10000"; // $0.01 USDC (6 decimals)
@@ -19,22 +19,20 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ message: `Unknown stock symbol: ${symbol}` }, { status: 400 });
   }
 
-  const paymentHeader = req.headers.get("x-payment") ?? req.headers.get("X-PAYMENT");
-  const apiKey = req.headers.get("x-capdesk-api-key") ?? "";
+  await ensureCloudStoreHydrated();
+  const apiKey = (req.headers.get("x-capdesk-api-key") ?? "").trim();
   const ownerAccount = apiKey ? findAccountByMcpKey(apiKey) : undefined;
+  const payTo = process.env.X402_PAY_TO_ADDRESS?.trim() || "Configure_X402_PAY_TO_ADDRESS_in_env";
 
-  const defaultAccount = getOrCreateAccount("paper-demo");
-  const payTo =
-    defaultAccount.agentVault?.publicKey ??
-    process.env.X402_PAY_TO_ADDRESS ??
-    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-
-  if (!paymentHeader && !ownerAccount) {
+  // Challenge Demo: returns spec-compliant HTTP 402 unless unlocked with a valid owner MCP key.
+  // Full on-chain x402 facilitator verification is required before accepting external X-PAYMENT headers.
+  if (!ownerAccount) {
     return NextResponse.json(
       {
         x402Version: 1,
+        mode: "challenge-demo",
         error:
-          "Payment Required — attach Solana USDC X-PAYMENT proof ($0.01 USDC) to unlock live CoinGecko + Pyth + Multi-DEX signal.",
+          "Payment Required — HTTP 402 challenge demo ($0.01 USDC on Solana). Unlock with your scoped x-capdesk-api-key or integrate an x402 Solana facilitator for live settlement.",
         accepts: [
           {
             scheme: "exact",
@@ -43,13 +41,13 @@ export async function GET(req: NextRequest) {
             asset: USDC_MINT,
             payTo,
             resource: req.nextUrl.toString(),
-            description: `CapDesk Guarded AI Signal for ${stock.symbol} (CoinGecko OHLCV + Pyth Wall Street Spread + Raydium/Orca/Meteora Pools)`,
+            description: `CapDesk Guarded AI Signal for ${stock.symbol} (CoinGecko OHLCV + Execution Spread + Raydium/Orca/Meteora Pools)`,
             mimeType: "application/json",
             maxTimeoutSeconds: 60,
             extra: {
               currency: "USDC",
               displayPrice: "$0.01 USDC",
-              protocol: "x402-solana",
+              protocol: "x402-solana-challenge-demo",
             },
           },
         ],
@@ -81,7 +79,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         protocol: "x402-solana",
-        settledBy: ownerAccount ? "capdesk-owner-key" : "x402-payment-header",
+        settledBy: "capdesk-owner-key",
         symbol: stock.symbol,
         company: stock.company,
         solanaMint: stock.mint,

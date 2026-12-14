@@ -62,38 +62,80 @@ function extractStockFromText(text: string): StockMeta | undefined {
 export interface CurrencyContext {
   currencyCode?: string;
   fxRate?: number;
+  /** Server-resolved CoinGecko FX rates keyed by uppercase ISO code (e.g., { NGN: 1480, EUR: 0.92 }) */
+  fxRatesByCode?: Record<string, number>;
+}
+
+const SYMBOL_TO_ISO: Array<{ regex: RegExp; code: string }> = [
+  { regex: /ARS\$\s*(\d+(?:\.\d+)?)/i, code: "ARS" },
+  { regex: /MX\$\s*(\d+(?:\.\d+)?)/i, code: "MXN" },
+  { regex: /R\$\s*(\d+(?:\.\d+)?)/i, code: "BRL" },
+  { regex: /₦\s*(\d+(?:\.\d+)?)/, code: "NGN" },
+  { regex: /€\s*(\d+(?:\.\d+)?)/, code: "EUR" },
+  { regex: /£\s*(\d+(?:\.\d+)?)/, code: "GBP" },
+  { regex: /₹\s*(\d+(?:\.\d+)?)/, code: "INR" },
+  { regex: /₺\s*(\d+(?:\.\d+)?)/, code: "TRY" },
+  { regex: /₱\s*(\d+(?:\.\d+)?)/, code: "PHP" },
+];
+
+export function detectExplicitCurrencyCode(text: string): string | null {
+  const clean = text.replace(/,/g, "");
+  for (const { regex, code } of SYMBOL_TO_ISO) {
+    if (regex.test(clean)) return code;
+  }
+  const codeMatch = clean.match(/\b\d+(?:\.\d+)?\s*(ngn|eur|gbp|inr|brl|ars|try|php|mxn)\b/i);
+  if (codeMatch) return codeMatch[1].toUpperCase();
+  return null;
+}
+
+function resolveRateForCode(code: string, ctx?: CurrencyContext): number | null {
+  const upper = code.toUpperCase();
+  if (upper === "USD") return 1;
+  const fromMap = ctx?.fxRatesByCode?.[upper];
+  if (fromMap && fromMap > 0) return fromMap;
+  if (ctx?.currencyCode?.toUpperCase() === upper && ctx?.fxRate && ctx.fxRate > 0) {
+    return ctx.fxRate;
+  }
+  // Never silently return 1 for an explicit non-USD currency (prevents ₦27,000 becoming $27,000!)
+  return null;
 }
 
 function extractAmountUsd(text: string, ctx?: CurrencyContext): number | null {
   const clean = text.replace(/,/g, "");
-  const fx = ctx?.fxRate && ctx.fxRate > 0 ? ctx.fxRate : 1;
-  const isLocal = Boolean(ctx?.currencyCode && ctx.currencyCode.toUpperCase() !== "USD" && fx > 0);
 
-  // Explicit USD ($20 or 20 USD/USDC)
+  // 1. Explicit non-USD currency symbols (parsed independently of active displayCurrency!)
+  for (const { regex, code } of SYMBOL_TO_ISO) {
+    const m = clean.match(regex);
+    if (m) {
+      const rate = resolveRateForCode(code, ctx);
+      if (!rate) return null; // Refuse to misprice when FX rate for that symbol is unavailable
+      return Number((Number(m[1]) / rate).toFixed(2));
+    }
+  }
+
+  // 2. Explicit non-USD ISO codes (e.g. "25000 NGN", "20 EUR")
+  const localCodeMatch = clean.match(/\b(\d+(?:\.\d+)?)\s*(ngn|eur|gbp|inr|brl|ars|try|php|mxn)\b/i);
+  if (localCodeMatch) {
+    const rate = resolveRateForCode(localCodeMatch[2], ctx);
+    if (!rate) return null;
+    return Number((Number(localCodeMatch[1]) / rate).toFixed(2));
+  }
+
+  // 3. Explicit USD ($20 or 20 USD/USDC)
   const dollarMatch = clean.match(/\$\s*(\d+(?:\.\d+)?)/);
-  if (dollarMatch && !/R\$\s*\d|ARS\$\s*\d|MX\$\s*\d/i.test(clean)) {
+  if (dollarMatch) {
     return Number(dollarMatch[1]);
   }
   const usdWordMatch = clean.match(/\b(\d+(?:\.\d+)?)\s*(?:usd|usdc|dollars?)\b/i);
   if (usdWordMatch) return Number(usdWordMatch[1]);
 
-  // Explicit local currency symbols (₦, €, £, ₹, R$, ₺, ₱, ARS$, MX$) or codes
-  const localSymMatch = clean.match(/(?:₦|€|£|₹|₺|₱|R\$|ARS\$|MX\$)\s*(\d+(?:\.\d+)?)/i);
-  if (localSymMatch) {
-    const rawLocal = Number(localSymMatch[1]);
-    return Number((rawLocal / (isLocal ? fx : 1)).toFixed(2));
-  }
-  const localCodeMatch = clean.match(/\b(\d+(?:\.\d+)?)\s*(?:ngn|eur|gbp|inr|brl|ars|try|php|mxn)\b/i);
-  if (localCodeMatch) {
-    const rawLocal = Number(localCodeMatch[1]);
-    return Number((rawLocal / (isLocal ? fx : 1)).toFixed(2));
-  }
-
-  // Fallback numeric amount (interprets in active displayCurrency when non-USD)
+  // 4. Bare numeric amount (interprets in active displayCurrency when non-USD)
+  const activeCode = (ctx?.currencyCode || "USD").toUpperCase();
   const numMatch = clean.match(/\b(\d+(?:\.\d+)?)\b/);
   if (numMatch) {
-    const raw = Number(numMatch[1]);
-    return isLocal ? Number((raw / fx).toFixed(2)) : raw;
+    const rate = resolveRateForCode(activeCode, ctx);
+    if (!rate) return null;
+    return Number((Number(numMatch[1]) / rate).toFixed(2));
   }
   return null;
 }
@@ -164,7 +206,11 @@ export function parseFastPathIntent(rawPrompt: string, ctx?: CurrencyContext): C
       cadenceLabel = "daily";
     }
 
-    const amt = extractAmountUsd(cleanedForAmount, ctx) ?? 25;
+    const amt = extractAmountUsd(cleanedForAmount, ctx);
+    if (amt === null) {
+      if (detectExplicitCurrencyCode(cleanedForAmount)) return { kind: "HELP" };
+      return { kind: "DCA_RULE", stock, amountUsd: 25, intervalMinutes, cadenceLabel };
+    }
     return { kind: "DCA_RULE", stock, amountUsd: amt, intervalMinutes, cadenceLabel };
   }
 
