@@ -1,23 +1,20 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
-  executeAutonomousVaultSwap,
   exportVaultPrivateKeyBase58,
   fetchVaultOnChainBalances,
   provisionScopedAgentVault,
   sweepVaultSolToOwner,
 } from "@/lib/agent-vault";
+import { executeGuardedTrade } from "@/lib/execution-service";
 import {
   appendLog,
-  computeRollingSpend,
   loadAccountFromCloud,
-  recordSpendEntry,
   saveAccountToCloud,
   toPublicAccount,
 } from "@/lib/store";
 import { getVerifiedSessionWallet } from "@/lib/wallet-auth";
-import { evaluateTradeGuardrails } from "@/lib/guardrails";
-import { fetchStockMarketSnapshot } from "@/lib/coingecko";
-import { findStock, USDC_MINT } from "@/lib/stocks";
+import { findStock } from "@/lib/stocks";
 
 export async function GET(req: NextRequest) {
   try {
@@ -56,6 +53,7 @@ export async function POST(req: NextRequest) {
       symbol?: string;
       side?: "buy" | "sell";
       amountUsd?: number;
+      idempotencyKey?: string;
       destinationAddress?: string;
       confirmExport?: boolean;
     };
@@ -101,70 +99,53 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.action === "EXECUTE_SWAP") {
-      const stock = findStock(String(body.symbol ?? "SPYx"));
+      const stock = findStock(String(body.symbol ?? ""));
       const side = body.side === "sell" ? "sell" : "buy";
-      const amountUsd = Math.max(1, Number(body.amountUsd ?? 5));
+      const amountUsd = Number(body.amountUsd ?? 0);
       if (!stock) {
         return NextResponse.json({ error: "INVALID_STOCK", message: "Unknown stock symbol." }, { status: 400 });
       }
+      if (!Number.isFinite(amountUsd) || amountUsd < 1) {
+        return NextResponse.json({ error: "INVALID_AMOUNT", message: "amountUsd must be >= 1." }, { status: 400 });
+      }
 
-      const snap = await fetchStockMarketSnapshot(stock, 30);
-      const guard = evaluateTradeGuardrails({
+      const idempotencyKey =
+        typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+          ? body.idempotencyKey.trim()
+          : `vault_${crypto.randomBytes(8).toString("hex")}`;
+
+      const outcome = await executeGuardedTrade({
+        accountId,
+        mode: "live",
+        source: "vault",
+        symbol: stock.symbol,
+        side,
         amountUsd,
-        change24hPct: snap.change24hPct,
-        policy: acc.policy,
-        spend: computeRollingSpend(acc, "live"),
+        idempotencyKey,
+        allowLiveFlagBypass: true, // Direct verified owner vault swap
       });
 
-      if (guard.status !== "AUTO_APPROVED") {
+      const refreshed = await loadAccountFromCloud(accountId);
+      if (!outcome.ok) {
         return NextResponse.json(
-          { error: "GUARDRAIL_BLOCKED", message: guard.reasons.join(" "), guardrail: guard },
-          { status: 403 }
+          {
+            error: outcome.conflict ? "IDEMPOTENCY_CONFLICT" : "EXECUTION_NOT_CONFIRMED",
+            message: outcome.message,
+            execution: outcome.execution,
+            guardrail: outcome.guardrail,
+            account: toPublicAccount(refreshed),
+          },
+          { status: outcome.conflict ? 409 : outcome.execution.status === "blocked" ? 403 : 202 }
         );
       }
 
-      const inputMint = side === "buy" ? USDC_MINT : stock.mint;
-      const outputMint = side === "buy" ? stock.mint : USDC_MINT;
-      const rawAmount =
-        side === "buy"
-          ? String(Math.floor(amountUsd * 1e6))
-          : String(Math.floor((amountUsd / snap.priceUsd) * 10 ** stock.decimals));
-
-      const res = await executeAutonomousVaultSwap({
-        encryptedSecretKey: acc.agentVault.encryptedSecretKey,
-        inputMint,
-        outputMint,
-        rawAmount,
-        expectedSpotUsd: snap.priceUsd,
-        outputDecimals: stock.decimals,
-        maxSpreadPct: 2.5,
+      return NextResponse.json({
+        txSig: outcome.execution.txSig,
+        shares: outcome.execution.filledShares ?? 0,
+        routeLabel: outcome.execution.routeLabel ?? "Jupiter",
+        execution: outcome.execution,
+        account: toPublicAccount(refreshed),
       });
-
-      const shares =
-        side === "buy" ? Number(res.outAmount) / 10 ** stock.decimals : amountUsd / snap.priceUsd;
-      if (side === "buy") {
-        recordSpendEntry(acc, { amountUsd, mode: "live" });
-      }
-      acc.orders.unshift({
-        id: `vault_${Date.now()}`,
-        mode: "live",
-        side,
-        symbol: stock.symbol,
-        amountUsd,
-        shares,
-        priceUsd: snap.priceUsd,
-        txSig: res.txSig,
-        source: "copilot",
-        timestamp: Date.now(),
-      });
-      appendLog(acc, {
-        source: "vault",
-        level: "success",
-        message: `Autonomous Vault Swap: ${side.toUpperCase()} $${amountUsd} ${stock.symbol} via ${res.routeLabel} (${res.txSig.slice(0, 8)}...).`,
-      });
-      await saveAccountToCloud(acc);
-
-      return NextResponse.json({ ...res, shares, account: toPublicAccount(acc) });
     }
 
     if (body.action === "EXPORT_KEY") {

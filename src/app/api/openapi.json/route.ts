@@ -32,10 +32,19 @@ export async function GET() {
           responses: { "200": { description: "Live Jupiter quote" } },
         },
       },
+      "/api/mcp/discovery": {
+        get: {
+          summary: "Public MCP Streamable HTTP discovery metadata (tool schemas, protocol versions, scopes)",
+          responses: { "200": { description: "MCP discovery metadata" } },
+        },
+      },
       "/api/mcp": {
         post: {
-          summary: "Model Context Protocol (MCP) JSON-RPC 2.0 endpoint for Claude Desktop & Cursor",
-          responses: { "200": { description: "JSON-RPC 2.0 MCP response" } },
+          summary: "Model Context Protocol (MCP) Streamable HTTP JSON-RPC 2.0 endpoint (GET returns 405). Default key scope is read_only; live MCP trading is disabled by default.",
+          responses: {
+            "200": { description: "JSON-RPC 2.0 MCP response" },
+            "202": { description: "Accepted notification (e.g. notifications/initialized)" },
+          },
         },
       },
     },

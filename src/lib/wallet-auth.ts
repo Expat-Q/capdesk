@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 import { PublicKey } from "@solana/web3.js";
 
 export const SESSION_COOKIE_NAME = "capdesk_session";
+export const GUEST_SESSION_COOKIE_NAME = "capdesk_guest_session";
 export const NONCE_COOKIE_NAME = "capdesk_nonce";
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
@@ -17,6 +18,10 @@ export function isRealSolanaWallet(accountId: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isValidGuestId(id: string): boolean {
+  return /^guest_[a-zA-Z0-9_-]{8,40}$/.test((id || "").trim());
 }
 
 function getSessionSecret(): Buffer {
@@ -93,6 +98,15 @@ export function createSessionToken(wallet: string): string {
   return signPayload({ wallet, exp });
 }
 
+export function createGuestSessionToken(guestId?: string): { guestId: string; token: string } {
+  const id =
+    guestId && isValidGuestId(guestId)
+      ? guestId
+      : `guest_${crypto.randomBytes(10).toString("hex")}`;
+  const exp = Date.now() + 7 * 24 * 60 * 60_000; // 7 days
+  return { guestId: id, token: signPayload({ guestId: id, exp }) };
+}
+
 export function verifySolanaEd25519Signature(params: {
   walletBase58: string;
   message: string;
@@ -119,39 +133,78 @@ export function getVerifiedSessionWallet(req: NextRequest): string | null {
   return parsed.wallet;
 }
 
+export function getVerifiedGuestSession(req: NextRequest): string | null {
+  const raw = req.cookies.get(GUEST_SESSION_COOKIE_NAME)?.value;
+  const parsed = verifySignedToken<{ guestId?: string; exp?: number }>(raw);
+  if (!parsed?.guestId || !isValidGuestId(parsed.guestId)) return null;
+  return parsed.guestId;
+}
+
+/**
+ * Strictly resolves the caller's authorized account from verified cookies only.
+ * A bare guest ID or foreign accountId in query/body NEVER grants authority.
+ */
 export function resolveAuthorizedAccount(
   req: NextRequest,
   requestedAccountId?: string
 ):
-  | { ok: true; accountId: string; isVerifiedWallet: boolean }
+  | { ok: true; accountId: string; isVerifiedWallet: boolean; isGuestSession: boolean }
   | { ok: false; status: number; error: string; message: string } {
   const sessionWallet = getVerifiedSessionWallet(req);
+  const sessionGuest = getVerifiedGuestSession(req);
   const reqId = (requestedAccountId || "").trim();
 
-  if (reqId && isRealSolanaWallet(reqId)) {
-    if (!sessionWallet || sessionWallet !== reqId) {
+  // 1. If caller has a verified wallet session
+  if (sessionWallet) {
+    if (reqId && reqId !== sessionWallet) {
       return {
         ok: false,
-        status: 401,
-        error: "WALLET_AUTH_REQUIRED",
-        message: "Sign the one-time CapDesk wallet challenge to verify ownership of this Solana wallet.",
+        status: 403,
+        error: "FORBIDDEN_ACCOUNT_MISMATCH",
+        message: "Requested account does not match your authenticated Solana wallet session.",
       };
     }
-    return { ok: true, accountId: sessionWallet, isVerifiedWallet: true };
+    return { ok: true, accountId: sessionWallet, isVerifiedWallet: true, isGuestSession: false };
   }
 
-  if (sessionWallet && (!reqId || reqId === "paper-demo")) {
-    return { ok: true, accountId: sessionWallet, isVerifiedWallet: true };
+  // 2. Caller explicitly asked for a real Solana wallet without a verified session
+  if (reqId && isRealSolanaWallet(reqId)) {
+    return {
+      ok: false,
+      status: 401,
+      error: "WALLET_AUTH_REQUIRED",
+      message: "Sign the one-time CapDesk wallet challenge to verify ownership of this Solana wallet.",
+    };
   }
 
-  // Isolated guest paper sandbox (never allowed on /api/vault or live mode)
-  if (reqId.startsWith("guest_") && reqId.length >= 10 && reqId.length <= 48) {
-    return { ok: true, accountId: reqId, isVerifiedWallet: false };
+  // 3. Authenticated guest session (strictly paper-only)
+  if (sessionGuest) {
+    if (reqId && reqId !== sessionGuest) {
+      return {
+        ok: false,
+        status: 403,
+        error: "FORBIDDEN_ACCOUNT_MISMATCH",
+        message: "Requested account does not match your authenticated guest session.",
+      };
+    }
+    return { ok: true, accountId: sessionGuest, isVerifiedWallet: false, isGuestSession: true };
   }
 
-  return { ok: true, accountId: "paper-demo", isVerifiedWallet: false };
+  // 4. Unauthenticated caller supplying a bare guest ID or account ID -> reject!
+  return {
+    ok: false,
+    status: 401,
+    error: "SESSION_REQUIRED",
+    message: "An authenticated wallet or guest session is required. Initialize a guest session via POST /api/auth/guest or sign in with your Solana wallet.",
+  };
 }
 
 export function hashMcpApiKey(rawKey: string): string {
   return crypto.createHash("sha256").update(rawKey.trim()).digest("hex");
+}
+
+export function redactSecrets(input: string): string {
+  return input
+    .replace(/\b(?:cdsk|vsol)_[a-fA-F0-9]{8,}\b/g, "[REDACTED_MCP_KEY]")
+    .replace(/Bearer\s+[A-Za-z0-9._-]{12,}/gi, "Bearer [REDACTED]");
 }

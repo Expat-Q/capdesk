@@ -4,11 +4,13 @@ import {
   applyPaperOrderOnAccount,
   computeRollingSpend,
   createDefaultAccount,
+  issueAccountMcpKey,
   loadAccountFromCloud,
   recordSpendEntry,
-  rotateAccountMcpKey,
+  revokeAccountMcpKey,
   saveAccountToCloud,
   toPublicAccount,
+  type McpKeyScope,
   type StoredRule,
 } from "@/lib/store";
 import { resolveAuthorizedAccount } from "@/lib/wallet-auth";
@@ -48,18 +50,68 @@ export async function POST(req: NextRequest) {
     const acc = await loadAccountFromCloud(accountId);
     const p = body.payload ?? {};
 
-    if (body.action === "ROTATE_MCP_KEY") {
-      const freshKey = rotateAccountMcpKey(acc);
+    if (body.action === "ISSUE_MCP_KEY" || body.action === "ROTATE_MCP_KEY") {
+      const requestedScope = (p.scope as McpKeyScope | undefined) ?? "read_only";
+      if (!["read_only", "paper_trade", "live_trade"].includes(requestedScope)) {
+        return NextResponse.json(
+          { error: "INVALID_SCOPE", message: "Scope must be read_only, paper_trade, or live_trade." },
+          { status: 400 }
+        );
+      }
+
+      if (body.action === "ROTATE_MCP_KEY" && Array.isArray(acc.mcpKeys)) {
+        for (const existing of acc.mcpKeys) {
+          if (!existing.revokedAt) {
+            await revokeAccountMcpKey(acc, existing.keyId);
+          }
+        }
+      }
+
+      try {
+        const { rawKey, record } = await issueAccountMcpKey(acc, {
+          scope: requestedScope,
+          label: typeof p.label === "string" ? p.label : undefined,
+          ttlDays: p.ttlDays !== undefined ? Number(p.ttlDays) : 30,
+          isVerifiedWallet: auth.isVerifiedWallet,
+          explicitLiveOptIn: Boolean(p.explicitLiveOptIn),
+        });
+        appendLog(acc, {
+          source: "manual",
+          level: "warn",
+          message: `Issued scoped MCP key ${record.keyId} (scope: ${record.scope}, expires ${new Date(record.expiresAt).toISOString().slice(0, 10)}).`,
+        });
+        await saveAccountToCloud(acc);
+        return NextResponse.json({
+          mcpApiKey: rawKey,
+          keyId: record.keyId,
+          scope: record.scope,
+          expiresAt: record.expiresAt,
+          account: toPublicAccount(acc),
+        });
+      } catch (err) {
+        return NextResponse.json(
+          { error: "KEY_ISSUANCE_DENIED", message: err instanceof Error ? err.message : "Key issuance denied." },
+          { status: 403 }
+        );
+      }
+    }
+
+    if (body.action === "REVOKE_MCP_KEY") {
+      const keyId = String(p.keyId ?? "").trim();
+      if (!keyId) {
+        return NextResponse.json({ error: "MISSING_KEY_ID", message: "keyId is required." }, { status: 400 });
+      }
+      const revoked = await revokeAccountMcpKey(acc, keyId);
+      if (!revoked) {
+        return NextResponse.json({ error: "KEY_NOT_FOUND", message: "MCP key not found on this account." }, { status: 404 });
+      }
       appendLog(acc, {
         source: "manual",
         level: "warn",
-        message: `Rotated scoped MCP API key (${acc.mcpKeyPrefix}). Previous key revoked.`,
+        message: `Revoked MCP key ${revoked.keyId} (${revoked.scope}).`,
       });
       await saveAccountToCloud(acc);
-      return NextResponse.json({
-        mcpApiKey: freshKey,
-        account: toPublicAccount(acc),
-      });
+      return NextResponse.json({ revoked: true, keyId: revoked.keyId, account: toPublicAccount(acc) });
     }
 
     if (body.action === "SET_MODE") {
@@ -186,8 +238,11 @@ export async function POST(req: NextRequest) {
     if (body.action === "ADD_RULE") {
       const intervalMinutes = Number(p.intervalMinutes ?? 10080);
       const executeImmediately = Boolean(p.executeImmediately);
+      const requestedRuleMode = p.executionMode === "live" && auth.isVerifiedWallet ? "live" : "paper";
       const rule: StoredRule = {
         id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        accountId: acc.accountId,
+        executionMode: requestedRuleMode,
         kind: (p.kind as StoredRule["kind"]) ?? "dca",
         stockSymbol: String(p.stockSymbol ?? "SPYx"),
         stockId: String(p.stockId ?? "sp500-xstock"),
@@ -237,15 +292,29 @@ export async function POST(req: NextRequest) {
     if (body.action === "APPROVE_TRIGGER") {
       const triggerId = String(p.triggerId ?? "");
       const trg = acc.pendingTriggers.find((t) => t.id === triggerId);
-      if (!trg) {
+      if (!trg || (trg.accountId && trg.accountId !== acc.accountId)) {
         return NextResponse.json({ error: "NOT_FOUND", message: "Trigger not found." }, { status: 404 });
+      }
+      if (trg.status && trg.status !== "pending") {
+        return NextResponse.json({ error: "ALREADY_RESOLVED", message: `Trigger is already ${trg.status}.` }, { status: 409 });
+      }
+      if (trg.expiresAt && Date.now() > trg.expiresAt) {
+        trg.status = "expired";
+        await saveAccountToCloud(acc);
+        return NextResponse.json({ error: "EXPIRED", message: "Approval request expired; re-quote before executing." }, { status: 410 });
+      }
+      if (trg.mode === "live") {
+        return NextResponse.json(
+          { error: "LIVE_APPROVAL_UNAVAILABLE", message: "Live quarantined approvals require re-quoting directly in Vault mode." },
+          { status: 400 }
+        );
       }
 
       if (trg.side === "buy") {
         const guard = evaluateTradeGuardrails({
           amountUsd: trg.amountUsd,
           policy: acc.policy,
-          spend: acc.spend,
+          spend: computeRollingSpend(acc, "paper"),
         });
         if (guard.status === "BLOCKED_FROZEN" || guard.status === "BLOCKED_CAP_EXCEEDED") {
           const msg = `Cannot approve — Hard Guardrail Block: ${guard.reasons.join(" ")}`;

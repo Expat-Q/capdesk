@@ -5,8 +5,25 @@ import { ShieldAlert, Snowflake, RotateCcw, Terminal, Play, Copy, Check } from "
 import { TopNav } from "@/components/layout/TopNav";
 import { useVeilAgent } from "@/context/VeilAgentContext";
 
+import type { McpKeyScope } from "@/lib/store";
+
 export default function GuardrailsPage() {
-  const { policy, spend, mcpApiKey, mcpKeyPrefix, rotateMcpKey, updatePolicy, resetSandbox, refreshAccount } = useVeilAgent();
+  const {
+    policy,
+    spend,
+    mcpApiKey,
+    mcpKeys,
+    mcpLiveTradingEnabled,
+    isWalletVerified,
+    issueMcpKey,
+    revokeMcpKey,
+    updatePolicy,
+    resetSandbox,
+    refreshAccount,
+  } = useVeilAgent();
+
+  const [selectedScope, setSelectedScope] = useState<McpKeyScope>("read_only");
+  const [keyError, setKeyError] = useState<string | null>(null);
 
   const [perTx, setPerTx] = useState(policy.perTxQuarantineMaxUsd);
   const [daily, setDaily] = useState(policy.dailyLimitUsd);
@@ -55,6 +72,33 @@ export default function GuardrailsPage() {
     });
     setSavedToast(true);
     setTimeout(() => setSavedToast(false), 2200);
+  }
+
+  async function runPaperPlaygroundTrade() {
+    setMcpLoading(true);
+    try {
+      const res = await fetch("/api/playground/test-trade", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbol: "SPYx", side: "buy", amountUsd: 10 }),
+      });
+      const json = await res.json();
+      setMcpOutput(JSON.stringify(json, null, 2));
+      await refreshAccount();
+    } catch (err) {
+      setMcpOutput(err instanceof Error ? err.message : "Playground test failed.");
+    } finally {
+      setMcpLoading(false);
+    }
+  }
+
+  async function handleIssueKey() {
+    setKeyError(null);
+    const res = await issueMcpKey({
+      scope: selectedScope,
+      explicitLiveOptIn: selectedScope === "live_trade",
+    });
+    if (!res.ok && res.error) setKeyError(res.error);
   }
 
   async function testMcpTool(toolName: string, args: Record<string, unknown>) {
@@ -238,36 +282,74 @@ export default function GuardrailsPage() {
               </a>
             </div>
 
-            {/* Personal MCP API Key (Hashed server-side; shown once on rotate) */}
-            <div className="rounded-control border border-borderSubtle bg-obsidian p-3 space-y-1.5">
-              <div className="flex items-center justify-between gap-2 font-mono text-[10px] uppercase text-inkMuted">
-                <span>Your `x-capdesk-api-key` (SHA-256 Hashed on Server)</span>
-                <div className="flex items-center gap-2.5">
+            {/* Scoped MCP API Key Issuance & Revocation (Defaults to read_only) */}
+            <div className="rounded-control border border-borderSubtle bg-obsidian p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] uppercase text-inkMuted">
+                <span>Scoped MCP Keys (SHA-256 Hashed · Shown Once)</span>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={selectedScope}
+                    onChange={(e) => setSelectedScope(e.target.value as McpKeyScope)}
+                    className="rounded border border-borderSubtle bg-panel px-2 py-0.5 text-[10px] text-ink"
+                  >
+                    <option value="read_only">read_only (default)</option>
+                    <option value="paper_trade">paper_trade</option>
+                    <option value="live_trade" disabled={!mcpLiveTradingEnabled || !isWalletVerified}>
+                      live_trade {mcpLiveTradingEnabled ? "" : "(disabled)"}
+                    </option>
+                  </select>
                   <button
                     type="button"
-                    onClick={() => rotateMcpKey()}
-                    className="text-skyAccent hover:underline"
+                    onClick={handleIssueKey}
+                    className="rounded bg-emeraldAccent px-2 py-0.5 font-bold text-[#06140F] hover:bg-emerald-400"
                   >
-                    {mcpApiKey ? "Rotate Key" : "Generate / Rotate Key"}
+                    Issue Key
                   </button>
-                  {mcpApiKey && (
+                </div>
+              </div>
+
+              {keyError && <div className="font-mono text-[10px] text-dangerRed">{keyError}</div>}
+
+              {mcpApiKey && (
+                <div className="rounded border border-emeraldAccent/40 bg-emeraldBg/40 p-2 space-y-1">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-emeraldAccent">
+                    <span>Copy now — this raw key will not be shown again:</span>
                     <button
                       type="button"
                       onClick={copyKey}
-                      className="inline-flex items-center gap-1 text-emeraldAccent hover:underline"
+                      className="inline-flex items-center gap-1 underline"
                     >
                       {copiedKey ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                       {copiedKey ? "Copied" : "Copy"}
                     </button>
-                  )}
+                  </div>
+                  <div className="font-mono text-[11px] text-ink break-all">{mcpApiKey}</div>
                 </div>
-              </div>
-              <div className="font-mono text-[11px] text-ink break-all">
-                {mcpApiKey ||
-                  (mcpKeyPrefix
-                    ? `${mcpKeyPrefix}•••••••• (hashed — click "Generate / Rotate Key" to issue a new key)`
-                    : 'Click "Generate / Rotate Key" to issue a scoped key')}
-              </div>
+              )}
+
+              {mcpKeys.length > 0 && (
+                <div className="space-y-1 pt-1">
+                  {mcpKeys.slice(0, 4).map((k) => (
+                    <div
+                      key={k.keyId}
+                      className="flex items-center justify-between font-mono text-[10px] text-inkMuted"
+                    >
+                      <span>
+                        {k.prefix} · <strong className="text-ink">{k.scope}</strong> · {k.status}
+                      </span>
+                      {k.status === "active" && (
+                        <button
+                          type="button"
+                          onClick={() => revokeMcpKey(k.keyId)}
+                          className="text-dangerRed hover:underline"
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap gap-2">
@@ -282,36 +364,27 @@ export default function GuardrailsPage() {
               <button
                 type="button"
                 disabled={mcpLoading}
-                onClick={() =>
-                  testMcpTool("capdesk_execute_trade", {
-                    symbol: "SPYx",
-                    side: "buy",
-                    amountUsd: 10,
-                    paperOnly: true,
-                  })
-                }
+                onClick={runPaperPlaygroundTrade}
                 className="inline-flex items-center gap-1.5 rounded-control border border-borderSubtle bg-obsidian px-3 py-1.5 font-mono text-[11px] text-skyAccent hover:border-skyAccent"
               >
-                <Play className="h-3 w-3" /> Test Paper Trade ($10 SPYx)
+                <Play className="h-3 w-3" /> Paper Playground Trade ($10 SPYx)
               </button>
             </div>
 
             <pre className="max-h-[240px] overflow-auto rounded-control border border-borderSubtle bg-obsidian p-3 font-mono text-[11px] text-inkMuted">
               {mcpLoading
-                ? "Calling live /api/mcp JSON-RPC 2.0 endpoint..."
+                ? "Running Streamable HTTP / Paper Playground check..."
                 : mcpOutput ||
                   JSON.stringify(
                     {
-                      endpoint: "/api/mcp",
-                      headers: { "x-capdesk-api-key": mcpApiKey || "cdsk_..." },
-                      autonomousTools: [
-                        "capdesk_list_stocks",
-                        "capdesk_analyze_stock",
-                        "capdesk_get_portfolio",
-                        "capdesk_execute_trade",
-                        "capdesk_create_rule",
-                        "capdesk_quote_trade",
-                      ],
+                      transport: "POST /api/mcp (Streamable HTTP)",
+                      discovery: "GET /api/mcp/discovery",
+                      headers: {
+                        "MCP-Protocol-Version": "2025-11-25",
+                        "x-capdesk-api-key": "<YOUR_CAPDESK_MCP_KEY>",
+                      },
+                      defaultScope: "read_only",
+                      liveTradingEnabled: mcpLiveTradingEnabled,
                     },
                     null,
                     2

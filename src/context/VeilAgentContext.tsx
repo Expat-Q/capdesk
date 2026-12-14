@@ -6,7 +6,9 @@ import { DEFAULT_GUARDRAIL_POLICY, type GuardrailPolicy } from "@/lib/guardrails
 import { resolveChartCurrency } from "@/lib/coingecko";
 import type {
   ActivityLogEntry,
+  McpKeyScope,
   PublicAccountState,
+  PublicMcpKeyMeta,
   StoredHolding,
   StoredOrder,
   StoredPendingTrigger,
@@ -78,7 +80,16 @@ interface VeilAgentContextValue {
   spend: { dailySpentUsd: number; weeklySpentUsd: number };
   mcpApiKey: string;
   mcpKeyPrefix: string;
-  rotateMcpKey: () => Promise<string | null>;
+  mcpKeys: PublicMcpKeyMeta[];
+  mcpLiveTradingEnabled: boolean;
+  rotateMcpKey: (scope?: McpKeyScope) => Promise<string | null>;
+  issueMcpKey: (opts?: {
+    scope?: McpKeyScope;
+    label?: string;
+    ttlDays?: number;
+    explicitLiveOptIn?: boolean;
+  }) => Promise<{ ok: boolean; rawKey?: string; error?: string }>;
+  revokeMcpKey: (keyId: string) => Promise<void>;
   agentVault?: { publicKey: string; createdAt: number };
   vaultBalances: VaultBalances | null;
   evaluatingRules: boolean;
@@ -159,6 +170,11 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
   const walletAddr = publicKey ? publicKey.toBase58() : null;
   const isWalletVerified = Boolean(walletAddr && verifiedWallet === walletAddr);
   const accountId = isWalletVerified && walletAddr ? walletAddr : guestId;
+
+  // Clear displayed MCP key secret whenever accountId changes
+  useEffect(() => {
+    setEphemeralMcpKey("");
+  }, [accountId]);
 
   // Clear server session cookie on wallet disconnect
   useEffect(() => {
@@ -283,7 +299,7 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAccount = useCallback(async () => {
     try {
-      // Check if an existing verified session matches the connected wallet
+      // Check if an existing verified wallet session matches the connected wallet
       if (walletAddr && verifiedWallet !== walletAddr) {
         const probe = await fetch(`/api/account?accountId=${encodeURIComponent(walletAddr)}`);
         if (probe.ok) {
@@ -296,7 +312,16 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
           }
         }
       }
-      const res = await fetch(`/api/account?accountId=${encodeURIComponent(accountId)}`);
+      let res = await fetch(`/api/account`);
+      if (res.status === 401) {
+        // Bootstrap an authenticated, paper-only HttpOnly guest session cookie
+        const gRes = await fetch("/api/auth/guest", { method: "POST" });
+        if (gRes.ok) {
+          const gj = await gRes.json();
+          if (typeof gj.guestId === "string") setGuestId(gj.guestId);
+          res = await fetch(`/api/account`);
+        }
+      }
       const json = await res.json();
       if (res.ok && json.account) {
         setAccount(json.account as PublicAccountState);
@@ -306,7 +331,7 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoadingAccount(false);
     }
-  }, [accountId, walletAddr, verifiedWallet]);
+  }, [walletAddr, verifiedWallet]);
 
   useEffect(() => {
     setLoadingAccount(true);
@@ -343,14 +368,46 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
     [postAccountAction, isWalletVerified, verifyWalletOwnership]
   );
 
-  const rotateMcpKey = useCallback(async (): Promise<string | null> => {
-    const json = await postAccountAction("ROTATE_MCP_KEY");
-    if (typeof json?.mcpApiKey === "string") {
-      setEphemeralMcpKey(json.mcpApiKey);
-      return json.mcpApiKey;
-    }
-    return null;
-  }, [postAccountAction]);
+  const rotateMcpKey = useCallback(
+    async (scope: McpKeyScope = "read_only"): Promise<string | null> => {
+      const json = await postAccountAction("ROTATE_MCP_KEY", { scope });
+      if (typeof json?.mcpApiKey === "string") {
+        setEphemeralMcpKey(json.mcpApiKey);
+        return json.mcpApiKey;
+      }
+      return null;
+    },
+    [postAccountAction]
+  );
+
+  const issueMcpKey = useCallback(
+    async (opts?: {
+      scope?: McpKeyScope;
+      label?: string;
+      ttlDays?: number;
+      explicitLiveOptIn?: boolean;
+    }): Promise<{ ok: boolean; rawKey?: string; error?: string }> => {
+      const json = await postAccountAction("ISSUE_MCP_KEY", {
+        scope: opts?.scope ?? "read_only",
+        label: opts?.label,
+        ttlDays: opts?.ttlDays ?? 30,
+        explicitLiveOptIn: Boolean(opts?.explicitLiveOptIn),
+      });
+      if (typeof json?.mcpApiKey === "string") {
+        setEphemeralMcpKey(json.mcpApiKey);
+        return { ok: true, rawKey: json.mcpApiKey };
+      }
+      return { ok: false, error: String(json?.message ?? "Could not issue MCP key.") };
+    },
+    [postAccountAction]
+  );
+
+  const revokeMcpKey = useCallback(
+    async (keyId: string) => {
+      await postAccountAction("REVOKE_MCP_KEY", { keyId });
+    },
+    [postAccountAction]
+  );
 
   const updatePolicy = useCallback(
     async (partial: Partial<GuardrailPolicy>) => {
@@ -521,7 +578,11 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
         spend: account?.spend ?? { dailySpentUsd: 0, weeklySpentUsd: 0 },
         mcpApiKey: ephemeralMcpKey,
         mcpKeyPrefix: account?.mcpKeyPrefix ?? "",
+        mcpKeys: account?.mcpKeys ?? [],
+        mcpLiveTradingEnabled: account?.mcpLiveTradingEnabled ?? false,
         rotateMcpKey,
+        issueMcpKey,
+        revokeMcpKey,
         agentVault: account?.agentVault,
         vaultBalances,
         evaluatingRules,

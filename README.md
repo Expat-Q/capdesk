@@ -60,10 +60,10 @@ CapDesk Server-Side Safety Engine — evaluateTradeGuardrails()
    - **Gemini 2.5 Flash:** Conversational market comparisons grounded in live CoinGecko prices, 24h volume, `RSI-14`, and `SMA-20`.
 5. **24/7 Autonomous Server Worker + Upstash Redis Cloud Persistence:**
    - Minute-level DCA intervals (`5m`, `20m`, `1h`, `Daily`, `Weekly`), Dip-Buy triggers, and Take-Profit rules persist across Vercel serverless cold starts via **Upstash Redis (`KV_REST_API_URL` / `KV_REST_API_TOKEN`)** (or local `.veilsol-data/accounts.json` in dev) and auto-evaluate via `src/instrumentation.ts` and `/api/cron/evaluate-rules` (`vercel.json` daily cron + optional 5-minute external cron pinger).
-6. **External AI Agent Standards (`/api/mcp`, `/api/x402/signal`, `/.well-known/agent.json`):**
-   - **Authenticated MCP JSON-RPC 2.0 (`/api/mcp`)** + **OpenAPI 3.0 (`/api/openapi.json`)** for Claude Desktop & Cursor (`capdesk_list_stocks`, `capdesk_analyze_stock`, `capdesk_get_portfolio`, `capdesk_execute_trade`, `capdesk_create_rule`, `capdesk_quote_trade`) authenticated via scoped `x-capdesk-api-key` — all bound by your hard caps.
-   - **`x402` Solana Micropayments (`/api/x402/signal`):** Spec-compliant `HTTP 402 Payment Required` endpoint selling live CoinGecko + Multi-DEX stock signals for `$0.01 USDC` on Solana.
-   - **Solana Agent Registry / A2A Card (`/.well-known/agent.json`):** Machine-readable discovery card linking CapDesk's MCP, x402, and Guardrail policies.
+6. **External AI Agent Standards (Streamable HTTP `/api/mcp`, `/api/mcp/discovery`, `/api/x402/signal`, `/.well-known/agent.json`):**
+   - **Streamable HTTP MCP (`POST /api/mcp`, discovery at `GET /api/mcp/discovery`):** Supports protocol negotiation (`2025-11-25`–`2024-11-05`), `ping`, `notifications/initialized` (`202`), Origin validation, and 6 typed tools. Keys are **SHA-256 hashed**, individually revocable & expiring, and **default to `read_only`** (`paper_trade` for Paper Sandbox; `live_trade` is **disabled by default** via `CAPDESK_ENABLE_MCP_LIVE_TRADING`).
+   - **Read-Only MCP Client Setup (Recommended First):** Issue a `read_only` key in `/guardrails`, point your MCP client at `POST /api/mcp` with header `x-capdesk-api-key: <YOUR_KEY>`, and call `capdesk_list_stocks`, `capdesk_analyze_stock`, `capdesk_get_portfolio`, or `capdesk_quote_trade` with zero mutation risk.
+   - **`x402` HTTP 402 Challenge Demo (`/api/x402/signal`):** Spec-compliant `HTTP 402` challenge demo unlockable with a valid owner MCP key (live external `X-PAYMENT` settlement requires an x402 Solana facilitator).
 
 ---
 

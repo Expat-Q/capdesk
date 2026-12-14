@@ -2,7 +2,7 @@
 import { fetchStockMarketSnapshot } from "@/lib/coingecko";
 import { getEcosystemIntel } from "@/lib/solana-ecosystem";
 import { findStock, USDC_MINT } from "@/lib/stocks";
-import { ensureCloudStoreHydrated, findAccountByMcpKey } from "@/lib/store";
+import { lookupMcpCredentialAuthoritative } from "@/lib/store";
 
 const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const PRICE_MICRO_USDC = "10000"; // $0.01 USDC (6 decimals)
@@ -19,9 +19,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ message: `Unknown stock symbol: ${symbol}` }, { status: 400 });
   }
 
-  await ensureCloudStoreHydrated();
   const apiKey = (req.headers.get("x-capdesk-api-key") ?? "").trim();
-  const ownerAccount = apiKey ? findAccountByMcpKey(apiKey) : undefined;
+  const lookup = apiKey ? await lookupMcpCredentialAuthoritative(apiKey).catch(() => null) : null;
+  const ownerAccount = lookup && lookup.ok ? lookup.account : undefined;
   const payTo = process.env.X402_PAY_TO_ADDRESS?.trim() || "Configure_X402_PAY_TO_ADDRESS_in_env";
 
   // Challenge Demo: returns spec-compliant HTTP 402 unless unlocked with a valid owner MCP key.
