@@ -106,10 +106,10 @@ CapDesk was inspired by an earlier NEAR-based concept (`VeilX-Agent`), and **the
 - Complete **CoinGecko Analyst & On-Chain API** engine (`coins/markets`, 10-currency `coins/{id}/ohlc`, `simple/price` FX conversion, `RSI-14`/`SMA-20`, volatility quarantine, and Solana DEX pool radar for Raydium/Orca/Meteora)
 - **Full App-Wide 10-Currency Mode** (charts, portfolio strip, spend caps, manual/DCA inputs, and local-currency AI Copilot execution)
 - **Live CoinGecko Spot vs. Jupiter DEX Execution Spread Guardrail**
-- **Server-side `evaluateTradeGuardrails()` engine** enforcing Hard Spend Caps (`BLOCKED_CAP_EXCEEDED`, `BLOCKED_FROZEN`) vs. Soft HitL Quarantine across Copilot, Manual Trade, 24/7 Worker, and MCP (`7/7` Vitest tests)
+- **Server-side `evaluateTradeGuardrails()` engine** enforcing Hard Spend Caps (`BLOCKED_CAP_EXCEEDED`, `BLOCKED_FROZEN`), mode-separated rolling 24h/7d spend windows, live `2.5%` CoinGecko Spot vs. Jupiter spread gating, and on-chain Solana tx confirmation (`12/12` Vitest tests)
 - **24/7 Server-Side Autonomous DCA & Dip-Buy Worker** (`src/instrumentation.ts` + `/api/cron/evaluate-rules` + `vercel.json`) with **Upstash Redis (`KV_REST_API`)** cloud persistence
 - **Scoped Solana Ed25519 Agent Vault** (`AES-256-GCM`, 1-click USDC/SOL deposits via `/api/rpc`, Solana Pay QR, SOL sweep, gated Base58 export)
-- **Authenticated MCP JSON-RPC 2.0 (`/api/mcp` with `capdesk_*` tools)**, **OpenAPI 3.0**, **`x402` Solana Micropayments (`/api/x402/signal`)**, and **`/.well-known/agent.json`**
+- **Authenticated MCP JSON-RPC 2.0 (`/api/mcp` with `capdesk_*` tools)** (SHA-256 hashed keys, `ping` & `notifications/initialized`, atomic Redis locks, idempotency keys), **SIWS Ed25519 wallet sessions**, **OpenAPI 3.0**, **`x402` HTTP 402 challenge demo (`/api/x402/signal`)**, and **`/.well-known/agent.json`**
 
 ---
 
@@ -144,7 +144,7 @@ SOLANA_RPC_URL=https://solana-rpc.publicnode.com
 # KV_REST_API_TOKEN=
 ```
 
-### 3. Run Unit Tests (`7/7` Vitest Passing) & Start
+### 3. Run Unit Tests (`12/12` Vitest Passing) & Start
 ```bash
 npm run test
 npm run dev
@@ -166,7 +166,7 @@ Open **[http://localhost:3000/terminal](http://localhost:3000/terminal)** and **
 ---
 
 ## Tech Stack
-- **Framework:** Next.js 15 (App Router, TypeScript), Tailwind CSS, Vitest (`7/7` guardrail & worker tests)
+- **Framework:** Next.js 15 (App Router, TypeScript), Tailwind CSS, Vitest (`12/12` security, guardrail & worker tests)
 - **Market Data:** CoinGecko API (10-currency `coins/{id}/ohlc`, `coins/markets`, `simple/price` FX, On-Chain Solana DEX pools)
 - **Persistence:** Zero-dependency Upstash Redis REST (`KV_REST_API_*`) on Vercel Serverless + local JSON store fallback
 - **AI & Agent Standards:** Gemini 2.5 Flash, Model Context Protocol (`/api/mcp`), OpenAPI 3.0, `x402` HTTP 402 Micropayments, `/.well-known/agent.json`

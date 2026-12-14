@@ -283,11 +283,16 @@ export default function GuardrailsPage() {
                 type="button"
                 disabled={mcpLoading}
                 onClick={() =>
-                  testMcpTool("capdesk_execute_trade", { symbol: "SPYx", side: "buy", amountUsd: 10 })
+                  testMcpTool("capdesk_execute_trade", {
+                    symbol: "SPYx",
+                    side: "buy",
+                    amountUsd: 10,
+                    paperOnly: true,
+                  })
                 }
                 className="inline-flex items-center gap-1.5 rounded-control border border-borderSubtle bg-obsidian px-3 py-1.5 font-mono text-[11px] text-skyAccent hover:border-skyAccent"
               >
-                <Play className="h-3 w-3" /> Test `capdesk_execute_trade($10 SPYx)`
+                <Play className="h-3 w-3" /> Test Paper Trade ($10 SPYx)
               </button>
             </div>
 

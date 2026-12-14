@@ -4,12 +4,15 @@ import { evaluateTradeGuardrails } from "@/lib/guardrails";
 import { fetchJupiterQuote } from "@/lib/jupiter";
 import { findStock, SOLANA_STOCKS, USDC_MINT } from "@/lib/stocks";
 import {
+  acquireAccountLock,
   appendLog,
   applyPaperOrderOnAccount,
   computeRollingSpend,
   ensureCloudStoreHydrated,
   findAccountByMcpKey,
+  loadAccountFromCloud,
   recordSpendEntry,
+  releaseAccountLock,
   saveAccountToCloud,
   toPublicAccount,
 } from "@/lib/store";
@@ -52,6 +55,8 @@ const MCP_TOOLS = [
         symbol: { type: "string", description: "Stock symbol e.g. SPYx, NVDAx" },
         side: { type: "string", enum: ["buy", "sell"] },
         amountUsd: { type: "number", description: "USD amount" },
+        paperOnly: { type: "boolean", description: "If true, forces Paper Sandbox execution even in Live mode" },
+        idempotencyKey: { type: "string", description: "Optional unique key to prevent duplicate execution on retries" },
       },
       required: ["symbol", "side", "amountUsd"],
     },
@@ -93,7 +98,7 @@ export async function GET() {
     name: "capdesk-mcp",
     version: "2.0.0",
     protocol: "MCP JSON-RPC 2.0",
-    authHeader: "x-capdesk-api-key (copy from /guardrails; defaults to paper-demo sandbox if omitted)",
+    authHeader: "x-capdesk-api-key (generate/rotate in /guardrails; required for portfolio, trade, and rule tools)",
     tools: MCP_TOOLS,
   });
 }
@@ -113,6 +118,14 @@ export async function POST(req: NextRequest) {
     };
 
     const id = rpc.id ?? null;
+
+    if (rpc.method === "notifications/initialized") {
+      return new NextResponse(null, { status: 202 });
+    }
+
+    if (rpc.method === "ping") {
+      return NextResponse.json({ jsonrpc: "2.0", id, result: {} });
+    }
 
     if (rpc.method === "initialize") {
       return NextResponse.json({
@@ -144,7 +157,14 @@ export async function POST(req: NextRequest) {
       }
 
       if (toolName === "capdesk_analyze_stock") {
-        const stock = findStock(String(args.symbol ?? "NVDAx")) ?? SOLANA_STOCKS[0];
+        const stock = findStock(String(args.symbol ?? ""));
+        if (!stock) {
+          return NextResponse.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown xStock symbol: ${String(args.symbol ?? "")}` },
+          });
+        }
         const daysNum = Number(args.days ?? 30);
         const days: 1 | 7 | 30 | 90 =
           daysNum === 1 || daysNum === 7 || daysNum === 30 || daysNum === 90 ? daysNum : 30;
@@ -211,6 +231,8 @@ export async function POST(req: NextRequest) {
         }
         const side = args.side === "sell" ? "sell" : "buy";
         const amountUsd = Number(args.amountUsd ?? 0);
+        const paperOnly = Boolean(args.paperOnly);
+        const idempotencyKey = typeof args.idempotencyKey === "string" ? args.idempotencyKey.trim() : "";
         if (!Number.isFinite(amountUsd) || amountUsd < 1) {
           return NextResponse.json({
             jsonrpc: "2.0",
@@ -218,132 +240,162 @@ export async function POST(req: NextRequest) {
             error: { code: -32602, message: "amountUsd must be a finite number >= 1." },
           });
         }
-        const snap = await fetchStockMarketSnapshot(stock, 30);
 
-        const guard = evaluateTradeGuardrails({
-          amountUsd,
-          change24hPct: snap.change24hPct,
-          policy: acc.policy,
-          spend: computeRollingSpend(acc, acc.executionMode),
-        });
-
-        if (guard.status !== "AUTO_APPROVED") {
-          appendLog(acc, {
-            source: "mcp",
-            level: "warn",
-            message: `MCP ${side.toUpperCase()} $${amountUsd} ${stock.symbol} blocked/quarantined: ${guard.reasons.join(" ")}`,
-          });
-          await saveAccountToCloud(acc);
+        const lockToken = await acquireAccountLock(acc.accountId, 45);
+        if (!lockToken) {
           return NextResponse.json({
             jsonrpc: "2.0",
             id,
-            result: {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({ executed: false, guardrail: guard }, null, 2),
-                },
-              ],
-            },
+            error: { code: -32002, message: "Account is busy processing another trade or rule tick. Retry shortly." },
           });
         }
 
-        if (acc.executionMode === "paper") {
-          const fill = applyPaperOrderOnAccount(acc, {
+        try {
+          const freshAcc = await loadAccountFromCloud(acc.accountId);
+          if (idempotencyKey && freshAcc.orders.some((o) => o.id === `idem_${idempotencyKey}`)) {
+            const existing = freshAcc.orders.find((o) => o.id === `idem_${idempotencyKey}`);
+            return NextResponse.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ executed: true, deduplicated: true, order: existing }, null, 2) }],
+              },
+            });
+          }
+
+          const snap = await fetchStockMarketSnapshot(stock, 30);
+          const effectiveMode: "paper" | "live" = paperOnly ? "paper" : freshAcc.executionMode;
+
+          const guard = evaluateTradeGuardrails({
+            amountUsd,
+            change24hPct: snap.change24hPct,
+            policy: freshAcc.policy,
+            spend: computeRollingSpend(freshAcc, effectiveMode),
+          });
+
+          if (guard.status !== "AUTO_APPROVED") {
+            appendLog(freshAcc, {
+              source: "mcp",
+              level: "warn",
+              message: `MCP ${side.toUpperCase()} $${amountUsd} ${stock.symbol} blocked/quarantined: ${guard.reasons.join(" ")}`,
+            });
+            await saveAccountToCloud(freshAcc);
+            return NextResponse.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({ executed: false, guardrail: guard }, null, 2),
+                  },
+                ],
+              },
+            });
+          }
+
+          if (effectiveMode === "paper") {
+            const fill = applyPaperOrderOnAccount(freshAcc, {
+              side,
+              symbol: stock.symbol,
+              amountUsd,
+              priceUsd: snap.priceUsd,
+              source: "mcp",
+            });
+            if (fill.ok && idempotencyKey && freshAcc.orders[0]) {
+              freshAcc.orders[0].id = `idem_${idempotencyKey}`;
+            }
+            appendLog(freshAcc, {
+              source: "mcp",
+              level: fill.ok ? "success" : "warn",
+              message: `MCP Autonomous Trade (Paper): ${fill.message}`,
+            });
+            await saveAccountToCloud(freshAcc);
+            return NextResponse.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify(
+                      { executed: fill.ok, mode: "paper", message: fill.message, paperCashUsd: freshAcc.paperCashUsd },
+                      null,
+                      2
+                    ),
+                  },
+                ],
+              },
+            });
+          }
+
+          // Live Solana Autonomous Execution via Scoped Agent Vault
+          if (!freshAcc.agentVault) {
+            return NextResponse.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      executed: false,
+                      error: "No Scoped Agent Vault provisioned. Provision & fund your Agent Vault in CapDesk first.",
+                    }),
+                  },
+                ],
+              },
+            });
+          }
+
+          const inputMint = side === "buy" ? USDC_MINT : stock.mint;
+          const outputMint = side === "buy" ? stock.mint : USDC_MINT;
+          const rawAmount =
+            side === "buy"
+              ? String(Math.floor(amountUsd * 1e6))
+              : String(Math.floor((amountUsd / snap.priceUsd) * 10 ** stock.decimals));
+          const swap = await executeAutonomousVaultSwap({
+            encryptedSecretKey: freshAcc.agentVault.encryptedSecretKey,
+            inputMint,
+            outputMint,
+            rawAmount,
+            expectedSpotUsd: snap.priceUsd,
+            outputDecimals: stock.decimals,
+            maxSpreadPct: 2.5,
+          });
+          const shares =
+            side === "buy" ? Number(swap.outAmount) / 10 ** stock.decimals : amountUsd / snap.priceUsd;
+          if (side === "buy") {
+            recordSpendEntry(freshAcc, { amountUsd, mode: "live" });
+          }
+          freshAcc.orders.unshift({
+            id: idempotencyKey ? `idem_${idempotencyKey}` : `mcp_${Date.now()}`,
+            mode: "live",
             side,
             symbol: stock.symbol,
             amountUsd,
+            shares,
             priceUsd: snap.priceUsd,
+            txSig: swap.txSig,
             source: "mcp",
+            timestamp: Date.now(),
           });
-          appendLog(acc, {
+          appendLog(freshAcc, {
             source: "mcp",
-            level: fill.ok ? "success" : "warn",
-            message: `MCP Autonomous Trade: ${fill.message}`,
+            level: "success",
+            message: `MCP Live Solana Vault Swap: ${side.toUpperCase()} $${amountUsd} ${stock.symbol} (${swap.txSig.slice(0, 8)}...).`,
           });
-          await saveAccountToCloud(acc);
+          await saveAccountToCloud(freshAcc);
           return NextResponse.json({
             jsonrpc: "2.0",
             id,
             result: {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify(
-                    { executed: fill.ok, mode: "paper", message: fill.message, paperCashUsd: acc.paperCashUsd },
-                    null,
-                    2
-                  ),
-                },
-              ],
+              content: [{ type: "text", text: JSON.stringify({ executed: true, mode: "live", ...swap }, null, 2) }],
             },
           });
+        } finally {
+          await releaseAccountLock(acc.accountId, lockToken);
         }
-
-        // Live Solana Autonomous Execution via Scoped Agent Vault
-        if (!acc.agentVault) {
-          return NextResponse.json({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    executed: false,
-                    error: "No Scoped Agent Vault provisioned. Provision & fund your Agent Vault in CapDesk first.",
-                  }),
-                },
-              ],
-            },
-          });
-        }
-
-        const inputMint = side === "buy" ? USDC_MINT : stock.mint;
-        const outputMint = side === "buy" ? stock.mint : USDC_MINT;
-        const rawAmount =
-          side === "buy"
-            ? String(Math.floor(amountUsd * 1e6))
-            : String(Math.floor((amountUsd / snap.priceUsd) * 10 ** stock.decimals));
-        const swap = await executeAutonomousVaultSwap({
-          encryptedSecretKey: acc.agentVault.encryptedSecretKey,
-          inputMint,
-          outputMint,
-          rawAmount,
-          expectedSpotUsd: snap.priceUsd,
-          outputDecimals: stock.decimals,
-          maxSpreadPct: 2.5,
-        });
-        const shares =
-          side === "buy" ? Number(swap.outAmount) / 10 ** stock.decimals : amountUsd / snap.priceUsd;
-        if (side === "buy") {
-          recordSpendEntry(acc, { amountUsd, mode: "live" });
-        }
-        acc.orders.unshift({
-          id: `mcp_${Date.now()}`,
-          mode: "live",
-          side,
-          symbol: stock.symbol,
-          amountUsd,
-          shares,
-          priceUsd: snap.priceUsd,
-          txSig: swap.txSig,
-          source: "mcp",
-          timestamp: Date.now(),
-        });
-        appendLog(acc, {
-          source: "mcp",
-          level: "success",
-          message: `MCP Live Solana Vault Swap: ${side.toUpperCase()} $${amountUsd} ${stock.symbol} (${swap.txSig.slice(0, 8)}...).`,
-        });
-        await saveAccountToCloud(acc);
-        return NextResponse.json({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify({ executed: true, mode: "live", ...swap }, null, 2) }],
-          },
-        });
       }
 
       if (toolName === "capdesk_create_rule") {
@@ -362,8 +414,30 @@ export async function POST(req: NextRequest) {
           });
         }
         const kind = args.kind === "dip_buy" ? "dip_buy" : "dca";
-        const amountUsd = Math.max(1, Number(args.amountUsd ?? 20));
-        const intervalMinutes = Math.max(1, Number(args.intervalMinutes ?? 60));
+        const amountUsd = Number(args.amountUsd ?? 0);
+        const intervalMinutes = Number(args.intervalMinutes ?? 60);
+        const triggerPriceUsd = args.triggerPriceUsd !== undefined ? Number(args.triggerPriceUsd) : undefined;
+        if (!Number.isFinite(amountUsd) || amountUsd < 1) {
+          return NextResponse.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "amountUsd must be a finite number >= 1." },
+          });
+        }
+        if (kind === "dca" && (!Number.isFinite(intervalMinutes) || intervalMinutes < 1)) {
+          return NextResponse.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "intervalMinutes must be a finite number >= 1." },
+          });
+        }
+        if (kind === "dip_buy" && (!Number.isFinite(triggerPriceUsd) || (triggerPriceUsd ?? 0) <= 0)) {
+          return NextResponse.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "triggerPriceUsd must be a positive number for dip_buy rules." },
+          });
+        }
         const cadenceLabel =
           intervalMinutes < 60
             ? `every ${intervalMinutes}m`
@@ -372,14 +446,15 @@ export async function POST(req: NextRequest) {
             : intervalMinutes === 1440
             ? "daily"
             : "weekly";
-        const triggerPriceUsd = args.triggerPriceUsd ? Number(args.triggerPriceUsd) : undefined;
         const summary =
           kind === "dca"
             ? `DCA $${amountUsd} into ${stock.symbol} (${cadenceLabel})`
             : `Buy $${amountUsd} ${stock.symbol} below $${(triggerPriceUsd ?? 0).toFixed(2)}`;
 
+        const ruleId = `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const nextRunAt = kind === "dca" ? Date.now() + intervalMinutes * 60_000 : undefined;
         acc.rules.unshift({
-          id: `rule_${Date.now()}`,
+          id: ruleId,
           kind,
           stockSymbol: stock.symbol,
           stockId: stock.id,
@@ -387,7 +462,7 @@ export async function POST(req: NextRequest) {
           intervalMinutes,
           cadenceLabel,
           triggerPriceUsd,
-          nextRunAt: kind === "dca" ? Date.now() + intervalMinutes * 60_000 : undefined,
+          nextRunAt,
           executionsCount: 0,
           lastStatus: "Created via MCP — monitored 24/7 by server worker",
           summary,
@@ -400,7 +475,14 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({
           jsonrpc: "2.0",
           id,
-          result: { content: [{ type: "text", text: JSON.stringify({ created: true, summary }, null, 2) }] },
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ created: true, ruleId, nextRunAt, summary }, null, 2),
+              },
+            ],
+          },
         });
       }
 
