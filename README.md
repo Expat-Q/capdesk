@@ -4,6 +4,7 @@
 >
 > Trade fractional U.S. stocks (`xStocks`) autonomously 24/7 on Solana **in your own local currency** — **without giving an AI agent custody of your main wallet keys**. Powered by **CoinGecko Multi-Currency OHLCV, Spot & On-Chain DEX Pools** as a deterministic safety oracle, **Gemini 2.5 Flash**, **Server-Enforced Hard Spend Caps**, **Scoped Ed25519 Agent Vaults**, **24/7 Server DCA Workers**, **Upstash Redis Cloud Persistence**, **Jupiter Swap v1**, **Authenticated MCP (`capdesk_*`)**, and **`x402` Solana Micropayments**.
 
+- **Live App:** [https://capdesk.expatq.lol/](https://capdesk.expatq.lol/)
 - **GitHub Repository:** [https://github.com/Expat-Q/capdesk](https://github.com/Expat-Q/capdesk)
 - **Demo Video (X):** [https://x.com/Zanny_Q/status/2132117113825300552](https://x.com/Zanny_Q/status/2132117113825300552?a=9qejPyPaQbDqsl1-nCY&s=20)
 
@@ -119,8 +120,10 @@ CapDesk was inspired by an earlier NEAR-based concept (`VeilX-Agent`), and **the
 - A **CoinGecko API Key** ([coingecko.com/en/api](https://www.coingecko.com/en/api))
 - A **Gemini API Key** ([aistudio.google.com](https://aistudio.google.com/)) for conversational LLM analysis
 
-### 1. Install Dependencies
+### 1. Clone & Install Dependencies
 ```bash
+git clone https://github.com/Expat-Q/capdesk.git
+cd capdesk
 npm install
 ```
 
