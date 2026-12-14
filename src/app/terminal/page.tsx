@@ -10,9 +10,10 @@ import { ManualTradePanel } from "@/components/terminal/ManualTradePanel";
 import { AgentVaultPanel } from "@/components/terminal/AgentVaultPanel";
 import { GuardrailsModal } from "@/components/terminal/GuardrailsModal";
 import { StockDropdown } from "@/components/terminal/StockDropdown";
+import { CurrencyDropdown } from "@/components/terminal/CurrencyDropdown";
 import { EcosystemStrip } from "@/components/terminal/EcosystemStrip";
 import { useVeilAgent } from "@/context/VeilAgentContext";
-import { CHART_CURRENCIES, type LiveStockTicker, type StockMarketSnapshot } from "@/lib/coingecko";
+import { type LiveStockTicker, type StockMarketSnapshot } from "@/lib/coingecko";
 
 function TerminalWorkspace() {
   const searchParams = useSearchParams();
@@ -22,6 +23,12 @@ function TerminalWorkspace() {
     displayCurrency,
     setDisplayCurrency,
     formatMoney,
+    formatCompactMoney,
+    executionMode,
+    agentVault,
+    vaultBalances,
+    walletBalances,
+    refreshVaultBalances,
     paperCashUsd,
     holdings,
     rules,
@@ -102,6 +109,48 @@ function TerminalWorkspace() {
   const totalCostBasisUsd = holdingEntries.reduce((sum, h) => sum + h.shares * h.avgCostUsd, 0);
   const unrealizedPnlUsd = totalHoldingsUsd - totalCostBasisUsd;
   const totalPaperEquity = paperCashUsd + totalHoldingsUsd;
+
+  // Live on-chain xStock holdings (strictly separated from paper balances)
+  const liveHoldingEntries = (() => {
+    const rows: Array<{
+      key: string;
+      symbol: string;
+      shares: number;
+      source: "Agent Vault" | "Main Wallet";
+      valueUsd: number;
+    }> = [];
+    if (vaultBalances?.stocks) {
+      for (const [symbol, shares] of Object.entries(vaultBalances.stocks)) {
+        if (shares > 0) {
+          rows.push({
+            key: `vault:${symbol}`,
+            symbol,
+            shares,
+            source: "Agent Vault",
+            valueUsd: shares * (priceBySymbol.get(symbol) ?? 0),
+          });
+        }
+      }
+    }
+    if (walletBalances?.stocks) {
+      for (const [symbol, shares] of Object.entries(walletBalances.stocks)) {
+        if (shares > 0) {
+          rows.push({
+            key: `wallet:${symbol}`,
+            symbol,
+            shares,
+            source: "Main Wallet",
+            valueUsd: shares * (priceBySymbol.get(symbol) ?? 0),
+          });
+        }
+      }
+    }
+    return rows;
+  })();
+  const totalLiveStocksUsd = liveHoldingEntries.reduce((sum, r) => sum + r.valueUsd, 0);
+  const displayedHoldingsCount =
+    executionMode === "live" ? liveHoldingEntries.length : holdingEntries.length;
+
   const dailyPct = Math.min(100, (spend.dailySpentUsd / Math.max(1, policy.dailyLimitUsd)) * 100);
 
   return (
@@ -111,52 +160,144 @@ function TerminalWorkspace() {
       <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-6 lg:px-8 space-y-6">
         {/* Clean Single-Row Portfolio & Guardrails Status Bar (Zero Clutter) */}
         <section className="flex flex-col gap-4 rounded-panel border border-borderSubtle bg-panel px-5 py-3.5 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 font-mono text-[12px] tabular-nums">
-            <div>
-              <span className="text-[10px] uppercase tracking-wider text-inkMuted block">
-                Available Cash ({displayCurrency})
-              </span>
-              <span className="text-[16px] font-bold text-emeraldAccent">
-                {formatMoney(paperCashUsd)}
-              </span>
-            </div>
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-3 font-mono text-[12px] tabular-nums">
+            {executionMode === "live" ? (
+              <>
+                <div className="min-w-0">
+                  <span className="text-[10px] uppercase tracking-wider text-inkMuted block whitespace-nowrap">
+                    Main Wallet (Live)
+                  </span>
+                  <div className="flex items-baseline gap-2 whitespace-nowrap">
+                    <span
+                      className="text-[16px] font-bold text-emeraldAccent"
+                      title={walletBalances ? `${walletBalances.usdc.toFixed(2)} USDC` : "Loading..."}
+                    >
+                      {walletBalances ? formatCompactMoney(walletBalances.usdc) : "—"}
+                    </span>
+                    <span className="text-[11px] text-inkMuted">
+                      {walletBalances ? `${walletBalances.sol.toFixed(3)} SOL` : "Syncing..."}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="hidden h-8 w-px bg-borderSubtle sm:block" />
+
+                <div className="min-w-0">
+                  <span className="text-[10px] uppercase tracking-wider text-inkMuted block whitespace-nowrap">
+                    Scoped Agent Vault
+                  </span>
+                  {agentVault ? (
+                    <div className="flex items-baseline gap-2 whitespace-nowrap">
+                      <span
+                        className="text-[16px] font-bold text-skyAccent"
+                        title={vaultBalances ? `${vaultBalances.usdc.toFixed(2)} USDC` : "Loading..."}
+                      >
+                        {vaultBalances ? formatCompactMoney(vaultBalances.usdc) : "—"}
+                      </span>
+                      <span className="text-[11px] text-inkMuted">
+                        {vaultBalances ? `${vaultBalances.sol.toFixed(3)} SOL` : "Syncing..."}
+                      </span>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setRightTab("vault")}
+                      className="mt-0.5 font-mono text-[12px] font-semibold text-amberWarn hover:underline whitespace-nowrap"
+                    >
+                      Not created — Setup Vault
+                    </button>
+                  )}
+                </div>
+
+                <div className="hidden h-8 w-px bg-borderSubtle sm:block" />
+
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10px] uppercase tracking-wider text-inkMuted whitespace-nowrap">
+                      Live xStocks ({liveHoldingEntries.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => refreshVaultBalances()}
+                      className="text-inkMuted hover:text-emeraldAccent transition-colors"
+                      title="Refresh on-chain balances"
+                      aria-label="Refresh on-chain balances"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                    </button>
+                  </div>
+                  <span
+                    className="text-[16px] font-bold text-ink whitespace-nowrap"
+                    title={formatMoney(totalLiveStocksUsd)}
+                  >
+                    {formatCompactMoney(totalLiveStocksUsd)}
+                  </span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="min-w-0">
+                  <span className="text-[10px] uppercase tracking-wider text-inkMuted block whitespace-nowrap">
+                    Paper Cash ({displayCurrency})
+                  </span>
+                  <span
+                    className="text-[16px] font-bold text-emeraldAccent whitespace-nowrap"
+                    title={formatMoney(paperCashUsd)}
+                  >
+                    {formatCompactMoney(paperCashUsd)}
+                  </span>
+                </div>
+
+                <div className="hidden h-8 w-px bg-borderSubtle sm:block" />
+
+                <div className="min-w-0">
+                  <span className="text-[10px] uppercase tracking-wider text-inkMuted block whitespace-nowrap">
+                    Invested ({holdingEntries.length})
+                  </span>
+                  <div className="flex items-baseline gap-1.5 whitespace-nowrap">
+                    <span
+                      className="text-[16px] font-bold text-skyAccent"
+                      title={formatMoney(totalHoldingsUsd)}
+                    >
+                      {formatCompactMoney(totalHoldingsUsd)}
+                    </span>
+                    <span
+                      className={`text-[11px] ${
+                        unrealizedPnlUsd >= 0 ? "text-emeraldAccent" : "text-dangerRed"
+                      }`}
+                    >
+                      ({unrealizedPnlUsd >= 0 ? "+" : ""}
+                      {formatCompactMoney(unrealizedPnlUsd)})
+                    </span>
+                  </div>
+                </div>
+
+                <div className="hidden h-8 w-px bg-borderSubtle sm:block" />
+
+                <div className="min-w-0">
+                  <span className="text-[10px] uppercase tracking-wider text-inkMuted block whitespace-nowrap">
+                    Paper Equity
+                  </span>
+                  <span
+                    className="text-[16px] font-bold text-ink whitespace-nowrap"
+                    title={formatMoney(totalPaperEquity)}
+                  >
+                    {formatCompactMoney(totalPaperEquity)}
+                  </span>
+                </div>
+              </>
+            )}
 
             <div className="hidden h-8 w-px bg-borderSubtle sm:block" />
 
-            <div>
-              <span className="text-[10px] uppercase tracking-wider text-inkMuted block">
-                Invested ({holdingEntries.length})
-              </span>
-              <span className="text-[16px] font-bold text-skyAccent">
-                {formatMoney(totalHoldingsUsd)}
-              </span>
-              <span
-                className={`ml-1.5 text-[11px] ${
-                  unrealizedPnlUsd >= 0 ? "text-emeraldAccent" : "text-dangerRed"
-                }`}
+            <div className="min-w-[165px]">
+              <div
+                className="flex items-center justify-between gap-3 text-[10px] uppercase tracking-wider text-inkMuted whitespace-nowrap"
+                title={`${formatMoney(spend.dailySpentUsd)} / ${formatMoney(policy.dailyLimitUsd)}`}
               >
-                ({unrealizedPnlUsd >= 0 ? "+" : ""}{formatMoney(unrealizedPnlUsd)})
-              </span>
-            </div>
-
-            <div className="hidden h-8 w-px bg-borderSubtle sm:block" />
-
-            <div>
-              <span className="text-[10px] uppercase tracking-wider text-inkMuted block">
-                Total Equity
-              </span>
-              <span className="text-[16px] font-bold text-ink">
-                {formatMoney(totalPaperEquity)}
-              </span>
-            </div>
-
-            <div className="hidden h-8 w-px bg-borderSubtle sm:block" />
-
-            <div className="min-w-[120px]">
-              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-inkMuted">
                 <span>24h Cap</span>
                 <span className="text-ink">
-                  {formatMoney(spend.dailySpentUsd)}/{formatMoney(policy.dailyLimitUsd)}
+                  {formatCompactMoney(spend.dailySpentUsd)} / {formatCompactMoney(policy.dailyLimitUsd)}
                 </span>
               </div>
               <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded bg-obsidian">
@@ -172,10 +313,11 @@ function TerminalWorkspace() {
             <button
               type="button"
               onClick={() => setCapsModalOpen(true)}
-              className="inline-flex h-9 items-center gap-1.5 rounded-control border border-borderSubtle bg-obsidian px-3 font-mono text-[11px] font-semibold uppercase text-ink hover:border-emeraldAccent hover:text-emeraldAccent transition-colors"
+              title={`Per-tx quarantine cap: ${formatMoney(policy.perTxQuarantineMaxUsd)}`}
+              className="inline-flex h-9 items-center gap-1.5 rounded-control border border-borderSubtle bg-obsidian px-3 font-mono text-[11px] font-semibold uppercase text-ink hover:border-emeraldAccent hover:text-emeraldAccent transition-colors whitespace-nowrap"
             >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              Set Caps ({formatMoney(policy.perTxQuarantineMaxUsd)}/tx)
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+              Set Caps ({formatCompactMoney(policy.perTxQuarantineMaxUsd)}/tx)
             </button>
             <button
               type="button"
@@ -230,18 +372,10 @@ function TerminalWorkspace() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
-                  <select
-                    aria-label="Chart Display Currency"
+                  <CurrencyDropdown
                     value={chartCurrency}
-                    onChange={(e) => setDisplayCurrency(e.target.value)}
-                    className="rounded-control border border-borderSubtle bg-obsidian px-2.5 py-1.5 font-mono text-[11px] font-semibold text-ink focus:border-emeraldAccent focus:outline-none"
-                  >
-                    {CHART_CURRENCIES.map((c) => (
-                      <option key={c.code} value={c.code}>
-                        {c.code} ({c.symbol})
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(code) => setDisplayCurrency(code)}
+                  />
 
                   <div className="inline-flex rounded-control border border-borderSubtle bg-obsidian p-0.5 font-mono text-[11px]">
                     {([1, 7, 30, 90] as const).map((d) => (
@@ -358,7 +492,7 @@ function TerminalWorkspace() {
                 <div className="inline-flex flex-wrap rounded-control border border-borderSubtle bg-obsidian p-0.5 font-mono text-[11px]">
                   {(
                     [
-                      ["holdings", `Holdings (${holdingEntries.length})`],
+                      ["holdings", `Holdings (${displayedHoldingsCount})`],
                       ["rules", `Active Rules (${rules.filter((r) => r.active).length})`],
                       ["orders", `Orders (${orders.length})`],
                       ["activity", `Activity (${activityLog.length})`],
@@ -382,9 +516,33 @@ function TerminalWorkspace() {
 
               {ledgerTab === "holdings" && (
                 <div className="space-y-2">
-                  {holdingEntries.length === 0 ? (
+                  {executionMode === "live" ? (
+                    liveHoldingEntries.length === 0 ? (
+                      <div className="py-6 text-center text-[13px] text-inkMuted">
+                        No on-chain xStock holdings found in your connected wallet or Agent Vault yet. Fund your <strong className="text-ink">Agent Vault</strong> or place a live trade to see reconciled balances here.
+                      </div>
+                    ) : (
+                      liveHoldingEntries.map((h) => (
+                        <div
+                          key={h.key}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-borderSubtle bg-obsidian px-4 py-3 font-mono text-[12px]"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold text-ink">{h.symbol}</span>
+                            <span className="rounded bg-panelAlt px-1.5 py-0.5 text-[10px] font-semibold text-skyAccent">
+                              {h.source}
+                            </span>
+                            <span className="text-inkMuted">· {h.shares.toFixed(5)} sh</span>
+                          </div>
+                          <div className="flex items-center gap-4 tabular-nums whitespace-nowrap">
+                            <span className="text-ink font-semibold">{formatMoney(h.valueUsd)}</span>
+                          </div>
+                        </div>
+                      ))
+                    )
+                  ) : holdingEntries.length === 0 ? (
                     <div className="py-6 text-center text-[13px] text-inkMuted">
-                      No stock positions yet. Start a 24/7 DCA in <strong className="text-ink">Trade &amp; Rules</strong> or ask the <strong className="text-ink">AI Copilot</strong>.
+                      No paper stock positions yet. Start a 24/7 DCA in <strong className="text-ink">Trade &amp; Rules</strong> or ask the <strong className="text-ink">AI Copilot</strong>.
                     </div>
                   ) : (
                     holdingEntries.map((h) => {
@@ -399,13 +557,14 @@ function TerminalWorkspace() {
                           <div>
                             <span className="font-bold text-ink">{h.symbol}</span>{" "}
                             <span className="text-inkMuted">
-                              · {h.shares.toFixed(5)} sh (avg ${h.avgCostUsd.toFixed(2)})
+                              · {h.shares.toFixed(5)} sh (avg {formatMoney(h.avgCostUsd)})
                             </span>
                           </div>
-                          <div className="flex items-center gap-4 tabular-nums">
-                            <span className="text-ink font-semibold">${valueUsd.toFixed(2)}</span>
+                          <div className="flex items-center gap-4 tabular-nums whitespace-nowrap">
+                            <span className="text-ink font-semibold">{formatMoney(valueUsd)}</span>
                             <span className={pnlUsd >= 0 ? "text-emeraldAccent" : "text-dangerRed"}>
-                              {pnlUsd >= 0 ? "+" : "-"}${Math.abs(pnlUsd).toFixed(2)}
+                              {pnlUsd >= 0 ? "+" : ""}
+                              {formatMoney(pnlUsd)}
                             </span>
                           </div>
                         </div>

@@ -69,6 +69,7 @@ interface VeilAgentContextValue {
   fxRate: number;
   setDisplayCurrency: (code: string) => void;
   formatMoney: (usdAmount: number) => string;
+  formatCompactMoney: (usdAmount: number) => string;
   executionMode: "paper" | "live";
   paperCashUsd: number;
   holdings: Record<string, StoredHolding>;
@@ -92,6 +93,7 @@ interface VeilAgentContextValue {
   revokeMcpKey: (keyId: string) => Promise<void>;
   agentVault?: { publicKey: string; createdAt: number };
   vaultBalances: VaultBalances | null;
+  walletBalances: VaultBalances | null;
   evaluatingRules: boolean;
   lastRuleCheckAt: number | null;
   refreshAccount: () => Promise<void>;
@@ -217,6 +219,7 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
   const [account, setAccount] = useState<PublicAccountState | null>(null);
   const [loadingAccount, setLoadingAccount] = useState<boolean>(true);
   const [vaultBalances, setVaultBalances] = useState<VaultBalances | null>(null);
+  const [walletBalances, setWalletBalances] = useState<VaultBalances | null>(null);
   const [evaluatingRules, setEvaluatingRules] = useState<boolean>(false);
   const [displayCurrency, setDisplayCurrencyState] = useState<string>("USD");
   const [fxRate, setFxRate] = useState<number>(1);
@@ -292,6 +295,29 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
         abs >= 1000 && curMeta.code !== "USD"
           ? Math.round(abs).toLocaleString("en-US")
           : abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      return `${sign}${curMeta.symbol}${formatted}`;
+    },
+    [fxRate, curMeta]
+  );
+
+  const formatCompactMoney = useCallback(
+    (usdAmount: number) => {
+      const converted = usdAmount * fxRate;
+      const abs = Math.abs(converted);
+      const sign = converted < 0 ? "-" : "";
+      if (abs >= 1_000_000) {
+        return `${sign}${curMeta.symbol}${(abs / 1_000_000).toFixed(abs >= 10_000_000 ? 1 : 2)}M`;
+      }
+      if (abs >= 10_000) {
+        return `${sign}${curMeta.symbol}${(abs / 1_000).toFixed(abs >= 100_000 ? 0 : 1)}K`;
+      }
+      if (abs === 0) {
+        return `${curMeta.symbol}0`;
+      }
+      const formatted =
+        abs >= 1000 && curMeta.code !== "USD"
+          ? Math.round(abs).toLocaleString("en-US")
+          : abs.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
       return `${sign}${curMeta.symbol}${formatted}`;
     },
     [fxRate, curMeta]
@@ -509,16 +535,35 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshVaultBalances = useCallback(async () => {
+    if (!isWalletVerified) {
+      setVaultBalances(null);
+      setWalletBalances(null);
+      return;
+    }
     try {
       const res = await fetch(`/api/vault?accountId=${encodeURIComponent(accountId)}`);
       const json = await res.json();
-      if (res.ok && json.provisioned && json.balances) {
-        setVaultBalances(json.balances as VaultBalances);
+      if (res.ok) {
+        setVaultBalances(json.provisioned && json.balances ? (json.balances as VaultBalances) : null);
+        setWalletBalances(json.walletBalances ? (json.walletBalances as VaultBalances) : null);
       }
     } catch {
       // Non-fatal
     }
-  }, [accountId]);
+  }, [accountId, isWalletVerified]);
+
+  const effectiveExecutionMode: "paper" | "live" = isWalletVerified
+    ? (account?.executionMode ?? "paper")
+    : "paper";
+
+  useEffect(() => {
+    if (effectiveExecutionMode === "live" && isWalletVerified) {
+      refreshVaultBalances();
+    } else if (!isWalletVerified) {
+      setVaultBalances(null);
+      setWalletBalances(null);
+    }
+  }, [effectiveExecutionMode, isWalletVerified, refreshVaultBalances]);
 
   const provisionVault = useCallback(async () => {
     if (!isWalletVerified) return;
@@ -567,7 +612,8 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
         fxRate,
         setDisplayCurrency,
         formatMoney,
-        executionMode: isWalletVerified ? (account?.executionMode ?? "paper") : "paper",
+        formatCompactMoney,
+        executionMode: effectiveExecutionMode,
         paperCashUsd: account?.paperCashUsd ?? 10000,
         holdings: account?.holdings ?? {},
         rules: account?.rules ?? [],
@@ -585,6 +631,7 @@ export function VeilAgentProvider({ children }: { children: React.ReactNode }) {
         revokeMcpKey,
         agentVault: account?.agentVault,
         vaultBalances,
+        walletBalances,
         evaluatingRules,
         lastRuleCheckAt: account?.lastRuleCheckAt ?? null,
         refreshAccount,

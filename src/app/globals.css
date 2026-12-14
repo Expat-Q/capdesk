@@ -32,3 +32,27 @@ body {
 .wallet-adapter-button-trigger:hover {
   background-color: #34d399 !important;
 }
+
+.dark-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #27323f #0b0e11;
+}
+
+.dark-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.dark-scrollbar::-webkit-scrollbar-track {
+  background: #0b0e11;
+  border-radius: 9999px;
+}
+
+.dark-scrollbar::-webkit-scrollbar-thumb {
+  background: #27323f;
+  border-radius: 9999px;
+}
+
+.dark-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #3b4b5e;
+}

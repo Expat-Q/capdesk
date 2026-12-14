@@ -26,8 +26,13 @@ export async function GET(req: NextRequest) {
       );
     }
     const acc = await loadAccountFromCloud(sessionWallet);
+    const walletBalances = await fetchVaultOnChainBalances(sessionWallet);
     if (!acc.agentVault) {
-      return NextResponse.json({ provisioned: false, balances: null });
+      return NextResponse.json({
+        provisioned: false,
+        balances: null,
+        walletBalances,
+      });
     }
 
     const balances = await fetchVaultOnChainBalances(acc.agentVault.publicKey);
@@ -36,6 +41,7 @@ export async function GET(req: NextRequest) {
       publicKey: acc.agentVault.publicKey,
       createdAt: acc.agentVault.createdAt,
       balances,
+      walletBalances,
     });
   } catch (err) {
     return NextResponse.json(
