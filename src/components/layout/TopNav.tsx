@@ -4,7 +4,7 @@ import React from "react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
-import { ShieldCheck, Snowflake, Lock } from "lucide-react";
+import { Snowflake, Lock } from "lucide-react";
 import { useVeilAgent } from "@/context/VeilAgentContext";
 
 const WalletMultiButton = dynamic(
@@ -20,8 +20,12 @@ export function TopNav() {
     <header className="sticky top-0 z-30 border-b border-borderSubtle bg-panel/95 backdrop-blur">
       <div className="mx-auto flex h-16 max-w-[1280px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
         <div className="flex items-center gap-4 min-w-0">
-          <Link href="/" className="flex items-center gap-2 shrink-0">
-            <ShieldCheck className="h-5 w-5 text-emeraldAccent" strokeWidth={1.85} />
+          <Link href="/" className="flex items-center gap-2.5 shrink-0">
+            <img
+              src="/capdesk-logo.jpg"
+              alt="CapDesk"
+              className="h-7 w-7 rounded-md border border-borderSubtle object-cover shrink-0"
+            />
             <span className="font-mono text-[15px] sm:text-[16px] font-bold tracking-tight uppercase text-ink">
               CapDesk
             </span>
@@ -69,7 +73,9 @@ export function TopNav() {
                   : "text-inkMuted hover:text-ink"
               }`}
             >
-              Paper ${Math.round(paperCashUsd).toLocaleString()}
+              {executionMode === "paper"
+                ? `Paper $${Math.round(paperCashUsd).toLocaleString()}`
+                : "Paper"}
             </button>
             <button
               type="button"

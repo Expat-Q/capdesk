@@ -1,4 +1,8 @@
-﻿# CapDesk — Hard-Capped Autonomous U.S. Stocks Agent on Solana
+﻿<p align="center">
+  <img src="public/capdesk-logo.jpg" alt="CapDesk Logo" width="88" />
+</p>
+
+# CapDesk — Hard-Capped Autonomous U.S. Stocks Agent on Solana
 
 > **Long Tail: A CoinGecko API Hackathon on Solana — AI Agents Track**
 >
